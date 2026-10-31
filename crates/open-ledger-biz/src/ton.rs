@@ -24,39 +24,63 @@ const V4R2_CODE_HASH: [u8; 32] = [
     0x84, 0x67, 0x89, 0xfb, 0x4a, 0xe5, 0x80, 0xc8, 0x78, 0x86, 0x6d, 0x95, 0x9d, 0xab, 0xd5, 0xc0,
 ];
 
+/// v4r2 代码 cell 的树深度。表示哈希的引用段要用到它（`@ton/core` 实测为 7），
+/// 深度算错同样会让 `state_init` 哈希（也就是地址）偏离原链。
+const V4R2_CODE_DEPTH: u16 = 7;
+
 /// 主网默认子钱包号。
 const SUBWALLET_ID: u32 = 698_983_191;
 
-/// 普通 cell 的表示哈希：`d1 · d2 · data · 引用哈希`。
+/// 普通 cell（level 0、非 exotic）的表示哈希：
+/// `d1 · d2 · data · (depth × refs) · (hash × refs)`。
 ///
-/// `d1` 低 3 位是 level mask（普通 cell 为 0），第 3 位是 exotic 标记，
-/// 高 3 位是引用数；`d2` 低 1 位标记最后一字节是否只用了部分 bit。
-fn cell_hash(bits: usize, data: &[u8], refs: &[[u8; 32]]) -> [u8; 32] {
-    let d1 = (refs.len() as u8) << 4;
+/// `d1` 的**低 3 位**是引用数（exotic 标记在第 3 位、level mask 在第 5 位以上，
+/// 这里恒为 0），不是 `refs << 4`；`d2 = ceil(bits/8) + floor(bits/8)`。
+/// 引用段先按顺序写所有深度（2 字节大端），再写所有哈希。
+fn cell_hash(bits: usize, data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
+    let d1 = refs.len() as u8;
     let d2 = ((bits / 8) * 2) as u8 + u8::from(bits % 8 != 0);
-    let mut buf = Vec::with_capacity(2 + data.len() + refs.len() * 32);
+    let mut buf = Vec::with_capacity(2 + data.len() + refs.len() * 34);
     buf.push(d1);
     buf.push(d2);
     buf.extend_from_slice(data);
-    for r in refs {
-        buf.extend_from_slice(r);
+    for (depth, _) in refs {
+        buf.extend_from_slice(&depth.to_be_bytes());
+    }
+    for (_, hash) in refs {
+        buf.extend_from_slice(hash);
     }
     sha256::hash(&buf)
 }
 
-/// v4r2 数据 cell：321 bit，最后一 bit 是空插件字典的终止位。
+/// v4r2 数据 cell：321 bit。
+///
+/// 布局 `seqno:u32 · subwallet:u32 · pubkey:bits256 · plugins(空)`，最后 1 bit 是
+/// 空插件字典的终止位。结尾补位遵循 TON 规则：先补 `1` 再补 `0` 到字节边界，
+/// 所以最后一个字节是 `0b0100_0000 = 0x40`（写成 `0x00` 会得到另一个哈希）。
 fn data_hash(pubkey: &[u8; 32]) -> [u8; 32] {
     let mut data = Vec::with_capacity(41);
     data.extend_from_slice(&0u32.to_be_bytes()); // seqno
     data.extend_from_slice(&SUBWALLET_ID.to_be_bytes());
     data.extend_from_slice(pubkey);
-    data.push(0x00); // plugins: dict 为空 → 一个 0 bit，补齐到字节边界
+    data.push(0x40); // 空插件字典 + TON 补位
     cell_hash(321, &data, &[])
 }
 
 /// 由公钥算出 `state_init` 哈希，也就是地址主体。
+///
+/// `state_init` cell 本身带 5 bit 数据：
+/// `split_depth(none=0) · special(none=0) · code(1) · data(1) · library(none=0)`，
+/// 补位后是 `0b0011_0100 = 0x34`；两个引用依次是 code（深度 7）与 data（深度 0）。
 pub fn state_init_hash(pubkey: &[u8; 32]) -> [u8; 32] {
-    cell_hash(0, &[], &[V4R2_CODE_HASH, data_hash(pubkey)])
+    cell_hash(
+        5,
+        &[0x34],
+        &[
+            (V4R2_CODE_DEPTH, V4R2_CODE_HASH),
+            (0, data_hash(pubkey)),
+        ],
+    )
 }
 
 /// CRC16-XMODEM（poly 0x1021，初值 0，输入输出均不反转）。
@@ -130,6 +154,19 @@ mod tests {
         assert_eq!(address.len(), 48, "36 字节 base64url 无填充");
         assert!(address.starts_with("EQ"), "mainnet bounceable 以 EQ 开头");
         assert!(!address.contains('='), "不补 padding");
+    }
+
+    /// 与官方库（`@ton/ton` 0.63.1 的 `WalletContractV4`）算出的地址逐字节一致。
+    /// 该向量同时钉住 `d1` 的引用数位、引用深度与 base64url 编码。
+    #[test]
+    fn address_matches_the_official_library() {
+        let pubkey = [0x01u8; 32];
+        assert_eq!(
+            hex::encode(state_init_hash(&pubkey)),
+            "f2ff337431e97b308b4671342bd24c442716bb760ffe386bfbfd74e84cc4ca4f"
+        );
+        let mainnet = encode_address(&state_init_hash(&pubkey));
+        assert_eq!(mainnet, "EQDy_zN0Mel7MItGcTQr0kxEJxa7dg_-OGv7_XToTMTKTw12");
     }
 
     #[test]

@@ -150,16 +150,24 @@ impl Bits {
     }
 }
 
-/// 普通 cell 的表示哈希：`d1 · d2 · data · (depth · hash) × refs`。
+/// 普通 cell（level 0、非 exotic）的表示哈希：
+/// `d1 · d2 · data · (depth × refs) · (hash × refs)`。
+///
+/// `d1` 的**低 3 位**是引用数（exotic 标记在第 3 位、level mask 在第 5 位以上，
+/// 这里恒为 0）；`d2 = ceil(bits/8) + floor(bits/8)`。把引用数写到高 4 位
+/// （`refs << 4`）会让任何带引用的 cell 哈希与原链不一致 —— order cell 的签名
+/// 因此会被钱包合约判为无效。
 fn cell_hash(bits: usize, data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
-    let d1 = (refs.len() as u8) << 4;
+    let d1 = refs.len() as u8;
     let d2 = ((bits / 8) * 2 + usize::from(bits % 8 != 0)) as u8;
     let mut buf = Vec::with_capacity(2 + data.len() + refs.len() * 34);
     buf.push(d1);
     buf.push(d2);
     buf.extend_from_slice(data);
-    for (depth, hash) in refs {
+    for (depth, _) in refs {
         buf.extend_from_slice(&depth.to_be_bytes());
+    }
+    for (_, hash) in refs {
         buf.extend_from_slice(hash);
     }
     sha256::hash(&buf)
@@ -829,18 +837,21 @@ impl chain_app_api::ModuleFactory for TonFactory {
 mod tests {
     use super::*;
 
-    /// 普通转账的 order 哈希必须稳定：它是钱包端独立重建 cell 后比对的对象。
+    /// 普通转账的 order 哈希必须与官方库逐字节一致：它是钱包端独立重建 cell 后
+    /// 比对并验签的对象。期望值由 `@ton/ton` / `@ton/core` 0.63.1
+    /// （`Cell.hash()`，即原链的表示哈希）对同一 cell 布局算出。
     #[test]
     fn order_hash_pins_the_v4r2_cell_layout() {
         let order = TxOrder {
             seqno: 1,
             timeout: 0x6000_0000,
-            value: 1_000_000_000u64.to_be_bytes().to_vec(),
+            // VarUInteger 16 的最小大端字节（4 字节），与主机构造的请求一致。
+            value: vec![0x3B, 0x9A, 0xCA, 0x00],
             chain: 0x00,
             to_hash: [0xAB; 32],
             bounce: false,
             send_mode: 3,
         };
-        assert_eq!(hex::encode(order.order_hash()), "831103d2b0f32abc03366aa491096b508257e82a66f436b00f68af0b8bf600d8");
+        assert_eq!(hex::encode(order.order_hash()), "a3e6e1914e11de11eaa7b6f68d7671e81850896342dfab02dfc03d27cd1c091d");
     }
 }
