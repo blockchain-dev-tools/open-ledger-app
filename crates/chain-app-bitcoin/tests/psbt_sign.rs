@@ -985,10 +985,36 @@ fn sign_psbt_nested_segwit_yields_a_bip143_signature() {
 
     let labels = review_labels(&document);
     assert_eq!(document.sections[0].title_key, "review.section.bitcoin");
+    // 交易级汇总。
+    assert!(labels.contains(&"review.field.tx_version".to_string()), "{labels:?}");
+    assert!(labels.contains(&"review.field.inputs".to_string()), "{labels:?}");
+    assert!(labels.contains(&"review.field.input_total".to_string()), "{labels:?}");
+    assert!(labels.contains(&"review.field.outputs".to_string()), "{labels:?}");
+    assert!(labels.contains(&"review.field.output_total".to_string()), "{labels:?}");
     assert!(labels.contains(&"review.field.fee_rate".to_string()), "{labels:?}");
     assert!(labels.contains(&"review.field.rbf".to_string()), "{labels:?}");
     assert!(labels.contains(&"review.field.locktime".to_string()), "{labels:?}");
-    assert!(labels.contains(&"review.field.change".to_string()), "{labels:?}");
+    assert!(labels.contains(&"review.field.locktime_mode".to_string()), "{labels:?}");
+    // 逐个输入 / 输出：vin 明细与找零地址都要出现。
+    for label in [
+        "review.field.input_index",
+        "review.field.input_outpoint",
+        "review.field.input_amount",
+        "review.field.input_address",
+        "review.field.input_type",
+        "review.field.input_path",
+        "review.field.input_sequence",
+        "review.field.input_sighash",
+        "review.field.input_owner",
+        "review.field.output_index",
+        "review.field.output_address",
+        "review.field.output_amount",
+        "review.field.output_type",
+        "review.field.output_change",
+        "review.field.output_path",
+    ] {
+        assert!(labels.contains(&label.to_string()), "缺少 {label}：{labels:?}");
+    }
 
     let first = fixture
         .runtime

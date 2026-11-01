@@ -253,7 +253,7 @@ class ChainHostBridge implements IChainHostService {
         if (address.isEmpty) return null;
         final path = action is Map && action['path'] is String
             ? action['path'] as String
-            : "m/44'/60'/0'/0/0";
+            : _firstOperationPath(action);
         final actionType =
             action is Map && action['type'] is String ? action['type'] as String : '';
         final network = document['network'];
@@ -274,6 +274,24 @@ class ChainHostBridge implements IChainHostService {
           status: map['status'] is String ? map['status'] as String : null,
         );
     }
+  }
+
+  /// 签名类审阅的展示路径：`action` 上没有 `path` 时（BTC 等按操作携带路径的
+  /// 模块），取第一条签名操作的派生路径，而不是写死某个链的默认账户。
+  static String _firstOperationPath(Object? action) {
+    if (action is! Map) return '';
+    final operations = action['operations'];
+    if (operations is! List || operations.isEmpty) return '';
+    final first = operations.first;
+    final raw = first is Map ? first['path'] : null;
+    if (raw is! List || raw.isEmpty) return '';
+    final out = StringBuffer('m');
+    for (final component in raw) {
+      if (component is! int) return '';
+      final hardened = (component & 0x80000000) != 0;
+      out.write("/${component & 0x7FFFFFFF}${hardened ? "'" : ''}");
+    }
+    return out.toString();
   }
 
   /// `public_parameters.payload_hex` of the first signing operation.

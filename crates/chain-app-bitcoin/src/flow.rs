@@ -801,38 +801,24 @@ impl SignFlow {
         let tx = self.tx.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let network_name = policy.network.display_name();
 
+        // 审阅必须覆盖设备解析出的全部交易字段：先交易级汇总，再逐输入、
+        // 逐输出列出明细，用户才能自己核对「钱从哪来、到哪去」。
         let mut fields = Vec::new();
-        let mut change_value: u64 = 0;
-        for (index, output) in tx.outputs.iter().enumerate() {
-            let change = self
-                .jobs
-                .iter()
-                .any(|job| job.change_output == Some(index));
-            if change {
-                change_value += output.value;
-                continue;
-            }
-            fields.push(Field {
-                label_key: "review.field.to".into(),
-                value: FieldValue::Address {
-                    value: display_script(&output.script_pubkey, policy.network),
-                    network: network_name.into(),
-                    role: "recipient".into(),
-                },
-            });
-            fields.push(Field {
-                label_key: "review.field.amount".into(),
-                value: FieldValue::Amount {
-                    raw: output.value.to_string(),
-                    decimals: 8,
-                    asset: "BTC".into(),
-                    ticker: Some("BTC".into()),
-                },
-            });
-        }
         let input_total: u64 = self.prevouts.iter().map(|out| out.value).sum();
         let output_total: u64 = tx.outputs.iter().map(|out| out.value).sum();
         let fee = input_total - output_total;
+
+        fields.push(text_field("review.field.tx_version", tx.version.to_string()));
+        fields.push(text_field(
+            "review.field.inputs",
+            tx.inputs.len().to_string(),
+        ));
+        fields.push(satoshi_field("review.field.input_total", input_total));
+        fields.push(text_field(
+            "review.field.outputs",
+            tx.outputs.len().to_string(),
+        ));
+        fields.push(satoshi_field("review.field.output_total", output_total));
         fields.push(Field {
             label_key: "review.field.fee".into(),
             value: FieldValue::Fee {
@@ -842,42 +828,105 @@ impl SignFlow {
                 asset: "BTC".into(),
             },
         });
-        fields.push(Field {
-            label_key: "review.field.inputs".into(),
-            value: FieldValue::Text {
-                value: tx.inputs.len().to_string(),
-            },
-        });
-        if change_value > 0 {
+        fields.push(text_field(
+            "review.field.fee_rate",
+            // vsize 由未签名交易估算，签名后可能略有出入。
+            format!("{} sat/vB (est.)", fee_rate(tx, policy.address_type, fee)),
+        ));
+        let rbf = tx.inputs.iter().any(|input| input.sequence < 0xFFFF_FFFE);
+        fields.push(text_field(
+            "review.field.rbf",
+            if rbf { "yes" } else { "no" }.into(),
+        ));
+        fields.push(text_field(
+            "review.field.locktime",
+            tx.lock_time.to_string(),
+        ));
+        fields.push(text_field(
+            "review.field.locktime_mode",
+            lock_time_mode(tx.lock_time).into(),
+        ));
+        fields.push(text_field(
+            "review.field.wallet_policy",
+            policy.address_type.as_str().into(),
+        ));
+
+        for (index, input) in tx.inputs.iter().enumerate() {
+            let prevout = self.prevouts.get(index).ok_or(crate::sw::WRONG_DATA)?;
+            let wallet_job = self.jobs.iter().find(|job| job.input == Some(index));
+            fields.push(text_field("review.field.input_index", index.to_string()));
+            let mut display_txid = input.previous_output.txid;
+            display_txid.reverse();
+            fields.push(text_field(
+                "review.field.input_outpoint",
+                format!("{}:{}", hex::encode(display_txid), input.previous_output.vout),
+            ));
+            fields.push(satoshi_field("review.field.input_amount", prevout.value));
             fields.push(Field {
-                label_key: "review.field.change".into(),
-                value: FieldValue::Amount {
-                    raw: change_value.to_string(),
-                    decimals: 8,
-                    asset: "BTC".into(),
-                    ticker: Some("BTC".into()),
+                label_key: "review.field.input_address".into(),
+                value: FieldValue::Address {
+                    value: display_script(&prevout.script_pubkey, policy.network),
+                    network: network_name.into(),
+                    role: "input".into(),
                 },
             });
+            fields.push(text_field(
+                "review.field.input_type",
+                script_type(&prevout.script_pubkey).into(),
+            ));
+            if let Some(job) = wallet_job {
+                fields.push(text_field(
+                    "review.field.input_path",
+                    format_path(&job.path),
+                ));
+            }
+            fields.push(text_field(
+                "review.field.input_sequence",
+                format!("0x{:08x}", input.sequence),
+            ));
+            fields.push(text_field(
+                "review.field.input_sighash",
+                sighash_label(policy.address_type, self.input_hash_type(index)),
+            ));
+            fields.push(text_field(
+                "review.field.input_owner",
+                if wallet_job.is_some() { "wallet" } else { "external" }.into(),
+            ));
         }
-        fields.push(Field {
-            label_key: "review.field.fee_rate".into(),
-            value: FieldValue::Text {
-                value: format!("{} sat/vB", fee_rate(tx, policy.address_type, fee)),
-            },
-        });
-        if tx.inputs.iter().any(|input| input.sequence < 0xFFFF_FFFE) {
+
+        for (index, output) in tx.outputs.iter().enumerate() {
+            let change_job = self
+                .jobs
+                .iter()
+                .find(|job| job.change_output == Some(index));
+            fields.push(text_field("review.field.output_index", index.to_string()));
             fields.push(Field {
-                label_key: "review.field.rbf".into(),
-                value: FieldValue::Text { value: "yes".into() },
-            });
-        }
-        if tx.lock_time != 0 {
-            fields.push(Field {
-                label_key: "review.field.locktime".into(),
-                value: FieldValue::Text {
-                    value: tx.lock_time.to_string(),
+                label_key: "review.field.output_address".into(),
+                value: FieldValue::Address {
+                    value: display_script(&output.script_pubkey, policy.network),
+                    network: network_name.into(),
+                    role: if change_job.is_some() {
+                        "change".into()
+                    } else {
+                        "recipient".into()
+                    },
                 },
             });
+            fields.push(satoshi_field("review.field.output_amount", output.value));
+            fields.push(text_field(
+                "review.field.output_type",
+                script_type(&output.script_pubkey).into(),
+            ));
+            fields.push(text_field(
+                "review.field.output_change",
+                if change_job.is_some() { "yes" } else { "no" }.into(),
+            ));
+            if let Some(job) = change_job {
+                fields.push(text_field(
+                    "review.field.output_path",
+                    format_path(&job.path),
+                ));
+            }
         }
 
         let account = self
@@ -1107,6 +1156,71 @@ fn find_derivation(
         return Ok(Some((path, key[1..].to_vec())));
     }
     Ok(None)
+}
+
+fn text_field(label_key: &str, value: String) -> Field {
+    Field {
+        label_key: label_key.into(),
+        value: FieldValue::Text { value },
+    }
+}
+
+fn satoshi_field(label_key: &str, value: u64) -> Field {
+    Field {
+        label_key: label_key.into(),
+        value: FieldValue::Amount {
+            raw: value.to_string(),
+            decimals: 8,
+            asset: "BTC".into(),
+            ticker: Some("BTC".into()),
+        },
+    }
+}
+
+/// BIP-32 路径的展示形式：`m/84'/1'/0'/0/0`。
+fn format_path(path: &[u32]) -> String {
+    let mut out = String::from("m");
+    for component in path {
+        let hardened = component & 0x8000_0000 != 0;
+        out.push_str(&format!(
+            "/{}{}",
+            component & 0x7FFF_FFFF,
+            if hardened { "'" } else { "" }
+        ));
+    }
+    out
+}
+
+/// BIP-65：小于 5 亿是区块高度，否则是 Unix 时间。
+fn lock_time_mode(lock_time: u32) -> &'static str {
+    if lock_time == 0 {
+        "none"
+    } else if lock_time < 500_000_000 {
+        "block height"
+    } else {
+        "unix time"
+    }
+}
+
+fn script_type(script: &[u8]) -> &'static str {
+    match script {
+        [0x76, 0xA9, 0x14, .., 0x88, 0xAC] => "P2PKH",
+        [0xA9, 0x14, .., 0x87] => "P2SH",
+        [0x00, 0x14, ..] => "P2WPKH",
+        [0x00, 0x20, ..] => "P2WSH",
+        [0x51, 0x20, ..] => "P2TR",
+        _ => "non-standard",
+    }
+}
+
+/// 模块实际签的摘要类型：非 taproot 一律按 `SIGHASH_ALL` 构造（见
+/// `input_sighash`），taproot 的 `0` 是 `SIGHASH_DEFAULT`。
+fn sighash_label(address_type: AddressType, hash_type: u8) -> String {
+    match (address_type, hash_type) {
+        (AddressType::Taproot, 0) => "SIGHASH_DEFAULT",
+        _ => "SIGHASH_ALL",
+    }
+    .to_string()
 }
 
 /// 把常见 `scriptPubKey` 渲染成地址；认不出时回退成十六进制。

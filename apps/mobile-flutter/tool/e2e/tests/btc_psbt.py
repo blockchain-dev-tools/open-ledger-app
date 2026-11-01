@@ -10,8 +10,9 @@ Merkle 化摘要，设备通过 `0xE000` 反向索取每一个字段（预映像
   T2  归属：YIELD 的公钥与独立派生的接收地址公钥一致
   T3  签名：P2WPKH 用 BIP-143（DER），P2TR 用 BIP-341（Schnorr，64B）独立验签
   T4  上链：拼出的交易被 `testmempoolaccept` 接受、广播后进块、UTXO 被花费
-  T5  审阅：确认页的金额 / 找零 / 手续费 / 费率 / RBF / locktime / 输入数
-      全部由设备自己解析 PSBT 得出
+  T5  审阅：交易版本 / 输入输出计数与总额 / 手续费 / 费率 / RBF / locktime，
+      以及每个 vin（outpoint、金额、地址、类型、路径、sequence、sighash、归属）
+      和每个输出（地址、金额、类型、是否找零、找零路径）全部由设备解析 PSBT 得出
 
 前置：
     tool/e2e/regtest/up.sh          # 本机 bitcoind（资金来自挖矿）
@@ -162,13 +163,25 @@ async def run_case(sess, ble, case: dict) -> None:
     rounds, data, sw = await psbt_host.sign_with_device(
         sess, ble, host, header,
         expect_texts=(
+            "Tx version: 2",
+            "Inputs: 1",
+            f"Input total: {value} sat",
+            "Outputs: 2",
+            f"Output total: {value - FEE} sat",
             f"Fee: {FEE} sat",
             "Fee rate: ",
             "RBF: yes",
             f"Locktime: {LOCKTIME}",
-            "Inputs: 1",
+            "Locktime type: block height",
+            "Input #0",
+            "Outpoint: ",
             f"Amount: {value - CHANGE - FEE} sat",
-            f"Change: {CHANGE} sat",
+            "Sighash: SIGHASH_DEFAULT" if taproot else "Sighash: SIGHASH_ALL",
+            "Owner: wallet",
+            "Output #0",
+            "Output #1",
+            "Change: yes",
+            "Change: no",
         ),
     )
     expect(sw == SW_SUCCESS,
@@ -231,7 +244,7 @@ async def run() -> int:
 
             for case in CASES:
                 await run_case(sess, ble, case)
-            print("  ✓ T5 审阅页的金额 / 找零 / 手续费 / 费率 / RBF / locktime 来自设备解析")
+            print("  ✓ T5 审阅页展示全部交易字段（汇总 + 每个 vin / 每个输出）")
 
     print("\n[OK] btc_psbt 通过")
     return 0

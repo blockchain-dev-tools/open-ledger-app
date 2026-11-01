@@ -550,17 +550,22 @@ class BleSession {
           'structHash': fields['review.field.struct_hash'] ?? '',
         };
       case 'review.section.bitcoin':
-        // BTC 审阅的字段随交易变化（多收款方、找零、手续费），按顺序渲染，
+        // BTC 审阅的字段随交易变化（多收款方、多输入、找零），按顺序渲染，
         // 不能走 Map：同名 label 会被覆盖。金额单位是 satoshi（`decimals=8`）。
+        // 交易级汇总 → 每个输入 → 每个输出，缩进行表示从属关系。
         final lines = <String>[];
         for (final (label, value) in _reviewFieldEntries(review.document)) {
           switch (label) {
-            case 'review.field.to':
-              lines.add('To: $value');
-            case 'review.field.amount':
-              lines.add('Amount: $value sat');
-            case 'review.field.change':
-              lines.add('Change: $value sat');
+            case 'review.field.tx_version':
+              lines.add('Tx version: $value');
+            case 'review.field.inputs':
+              lines.add('Inputs: $value');
+            case 'review.field.input_total':
+              lines.add('Input total: $value sat');
+            case 'review.field.outputs':
+              lines.add('Outputs: $value');
+            case 'review.field.output_total':
+              lines.add('Output total: $value sat');
             case 'review.field.fee':
               lines.add('Fee: $value sat');
             case 'review.field.fee_rate':
@@ -569,14 +574,46 @@ class BleSession {
               lines.add('RBF: $value');
             case 'review.field.locktime':
               lines.add('Locktime: $value');
-            case 'review.field.inputs':
-              lines.add('Inputs: $value');
+            case 'review.field.locktime_mode':
+              lines.add('Locktime type: $value');
+            case 'review.field.wallet_policy':
+              lines.add('Wallet policy: $value');
+            case 'review.field.input_index':
+              lines.add('Input #$value');
+            case 'review.field.input_outpoint':
+              lines.add('  Outpoint: $value');
+            case 'review.field.input_amount':
+              lines.add('  Amount: $value sat');
+            case 'review.field.input_address':
+              lines.add('  Address: $value');
+            case 'review.field.input_type':
+              lines.add('  Type: $value');
+            case 'review.field.input_path':
+              lines.add('  Path: $value');
+            case 'review.field.input_sequence':
+              lines.add('  Sequence: $value');
+            case 'review.field.input_sighash':
+              lines.add('  Sighash: $value');
+            case 'review.field.input_owner':
+              lines.add('  Owner: $value');
+            case 'review.field.output_index':
+              lines.add('Output #$value');
+            case 'review.field.output_address':
+              lines.add('  To: $value');
+            case 'review.field.output_amount':
+              lines.add('  Amount: $value sat');
+            case 'review.field.output_type':
+              lines.add('  Type: $value');
+            case 'review.field.output_change':
+              lines.add('  Change: $value');
+            case 'review.field.output_path':
+              lines.add('  Path: $value');
             case 'review.field.address':
               break; // 账户地址已由确认页头部展示
           }
         }
         return {
-          'type': 'personal_msg',
+          'type': 'bitcoin_tx',
           'message': lines.join('\n'),
           'messageHex': review.payloadHex,
         };

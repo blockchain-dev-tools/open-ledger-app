@@ -115,6 +115,10 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
         return _buildEthTxDetails(parsed);
       case 'personal_msg':
         return _buildPersonalMsgDetails(parsed);
+      case 'bitcoin_tx':
+        // BTC 审阅已由设备解析出金额/找零/手续费，卡片标题用「交易」而非「消息」。
+        return _buildPersonalMsgDetails(parsed,
+            title: AppLocalizations.of(context)!.transaction);
       case 'eip712':
         return _buildEip712Details(parsed);
       case 'solana_tx':
@@ -627,13 +631,13 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
     return name[0].toUpperCase() + name.substring(1);
   }
 
-  Widget _buildPersonalMsgDetails(Map<String, dynamic> data) {
+  Widget _buildPersonalMsgDetails(Map<String, dynamic> data, {String? title}) {
     return _card(
       _hpad(Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            AppLocalizations.of(context)!.messageToSign,
+            title ?? AppLocalizations.of(context)!.messageToSign,
             style: TextStyle(
               color: widget.neo ? c.text : c.text.withAlpha(130),
               fontSize: 13,

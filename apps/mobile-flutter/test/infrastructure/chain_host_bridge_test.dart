@@ -74,6 +74,24 @@ void main() {
       expect(review.sectionKind, 'review.section.transaction');
     });
 
+    test('falls back to the first operation path when action has none', () {
+      // BTC 的 `ReviewAction::Sign` 不带 `path`，路径挂在每个签名操作上。
+      const sign =
+          '{"kind":"review","review_id":11,'
+          '"action":{"type":"sign","operations":[{"operation_id":1,'
+          '"path":[2147483732,2147483649,2147483648,0,0],'
+          '"public_parameters":{"payload_hex":""}}]},'
+          '"document":{"operation":"transaction","network":{"name":"Bitcoin",'
+          '"chain_id":null},'
+          '"account":"tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pz3cppk",'
+          '"parse_status":"complete","sections":[{"title_key":'
+          '"review.section.bitcoin","fields":[]}],"risks":[]}}';
+
+      final review = ChainHostBridge.parseReply(sign) as ChainHostReview;
+      expect(review.path, "m/84'/1'/0'/0/0");
+      expect(review.sectionKind, 'review.section.bitcoin');
+    });
+
     test('falls back to the section field when the account is absent', () {
       final reply = ChainHostBridge.parseReply(reviewJson(account: 'null'));
 

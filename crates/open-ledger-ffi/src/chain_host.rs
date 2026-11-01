@@ -526,9 +526,12 @@ fn render_review(review_id: u64, document: &ReviewDocument, action: &ReviewActio
                             format!("\"{}\":\"{}\"", json_escape(key), hex::encode(value))
                         })
                         .collect();
+                    let path: Vec<String> =
+                        operation.path.iter().map(u32::to_string).collect();
                     format!(
-                        "{{\"operation_id\":{},\"public_parameters\":{{{}}}}}",
+                        "{{\"operation_id\":{},\"path\":[{}],\"public_parameters\":{{{}}}}}",
                         operation.operation_id,
+                        path.join(","),
                         parameters.join(",")
                     )
                 })
