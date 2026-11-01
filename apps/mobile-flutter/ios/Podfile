@@ -5,7 +5,7 @@
 # executable, exposing #[no_mangle] symbols to DynamicLibrary.process().
 # ─────────────────────────────────────────────────────────────────────────────
 
-platform :ios, '15.0'
+platform :ios, '15.5'
 
 # CocoaPods analytics sends program stats by default. Disable by setting:
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
