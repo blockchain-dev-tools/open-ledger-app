@@ -410,5 +410,14 @@
   "keystoneErrorUnexpectedQr": "这个二维码不是 Keystone 签名请求。",
   "keystoneErrorInvalidRequest": "无法解析这个签名请求。",
   "keystoneErrorCodecUnavailable": "当前构建不支持二维码。",
-  "keystoneErrorSigning": "签名失败，未向主机发送任何内容。"
+  "keystoneErrorSigning": "签名失败，未向主机发送任何内容。",
+  "safeDeployment": "Safe 部署",
+  "safeVersion": "Safe 版本",
+  "safeAddress": "Safe 地址",
+  "safeFactory": "Factory 合约",
+  "safeSingleton": "Singleton",
+  "safeThreshold": "签名阈值",
+  "safeOwner": "Owner",
+  "safeFallbackHandler": "Fallback handler",
+  "safeSaltNonce": "Salt nonce"
 }

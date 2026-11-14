@@ -1128,4 +1128,31 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get keystoneErrorSigning => '署名に失敗しました。ホストには何も送信していません。';
+
+  @override
+  String get safeDeployment => 'Safe デプロイ';
+
+  @override
+  String get safeVersion => 'Safe バージョン';
+
+  @override
+  String get safeAddress => 'Safe アドレス';
+
+  @override
+  String get safeFactory => 'ファクトリー';
+
+  @override
+  String get safeSingleton => 'シングルトン';
+
+  @override
+  String get safeThreshold => 'しきい値';
+
+  @override
+  String get safeOwner => 'オーナー';
+
+  @override
+  String get safeFallbackHandler => 'フォールバックハンドラー';
+
+  @override
+  String get safeSaltNonce => 'ソルトノンス';
 }

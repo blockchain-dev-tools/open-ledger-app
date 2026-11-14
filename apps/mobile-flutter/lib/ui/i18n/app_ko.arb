@@ -410,5 +410,14 @@
   "keystoneErrorUnexpectedQr": "이 QR 코드는 Keystone 서명 요청이 아닙니다.",
   "keystoneErrorInvalidRequest": "이 서명 요청을 해석할 수 없습니다.",
   "keystoneErrorCodecUnavailable": "이 빌드에서는 QR을 사용할 수 없습니다.",
-  "keystoneErrorSigning": "서명에 실패했습니다. 호스트로 아무것도 전송하지 않았습니다."
+  "keystoneErrorSigning": "서명에 실패했습니다. 호스트로 아무것도 전송하지 않았습니다.",
+  "safeDeployment": "Safe 배포",
+  "safeVersion": "Safe 버전",
+  "safeAddress": "Safe 주소",
+  "safeFactory": "팩토리",
+  "safeSingleton": "싱글턴",
+  "safeThreshold": "임계값",
+  "safeOwner": "소유자",
+  "safeFallbackHandler": "폴백 핸들러",
+  "safeSaltNonce": "솔트 논스"
 }

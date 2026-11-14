@@ -1168,4 +1168,31 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get keystoneErrorSigning =>
       'Signing failed. Nothing was sent to the host.';
+
+  @override
+  String get safeDeployment => 'Safe Deployment';
+
+  @override
+  String get safeVersion => 'Safe version';
+
+  @override
+  String get safeAddress => 'Safe address';
+
+  @override
+  String get safeFactory => 'Factory';
+
+  @override
+  String get safeSingleton => 'Singleton';
+
+  @override
+  String get safeThreshold => 'Threshold';
+
+  @override
+  String get safeOwner => 'Owner';
+
+  @override
+  String get safeFallbackHandler => 'Fallback handler';
+
+  @override
+  String get safeSaltNonce => 'Salt nonce';
 }

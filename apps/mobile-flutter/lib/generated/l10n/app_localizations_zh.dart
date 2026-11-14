@@ -1111,4 +1111,31 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get keystoneErrorSigning => '签名失败，未向主机发送任何内容。';
+
+  @override
+  String get safeDeployment => 'Safe 部署';
+
+  @override
+  String get safeVersion => 'Safe 版本';
+
+  @override
+  String get safeAddress => 'Safe 地址';
+
+  @override
+  String get safeFactory => 'Factory 合约';
+
+  @override
+  String get safeSingleton => 'Singleton';
+
+  @override
+  String get safeThreshold => '签名阈值';
+
+  @override
+  String get safeOwner => 'Owner';
+
+  @override
+  String get safeFallbackHandler => 'Fallback handler';
+
+  @override
+  String get safeSaltNonce => 'Salt nonce';
 }

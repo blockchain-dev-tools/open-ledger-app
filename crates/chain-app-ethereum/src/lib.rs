@@ -10,10 +10,11 @@ use chain_app_api::{
     AppDescriptor, AppError, CancelReason, CapabilitySet, ChainApp, Curve, DerivationRule,
     DerivationScheme, Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput,
     NetworkId, OperationKind, OperationState, ParseStatus, PublicKeyRequest, ReviewAction,
-    ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, ServiceResult, SessionConfig,
+    ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel, RiskSource,
+    ServiceResult, SessionConfig,
     SignOperation, SignPlan, SignScheme, Wire, API_VERSION,
 };
-use open_ledger_crypto::rlp::{rlp_addr, rlp_val_uint};
+use open_ledger_crypto::rlp::{bytes_to_decimal, rlp_addr, rlp_val_uint};
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -46,6 +47,40 @@ const P2_EIP712_V0: u8 = 0x00;
 const MAX_PERSONAL_MESSAGE: usize = 4096;
 /// 交易 RLP 上限（多分片累积）。
 const MAX_TX_BYTES: usize = 32 * 1024;
+
+/// Safe v1.5.0 部署识别的白名单。桌面端只支持这四条链；不在白名单里的
+/// `createProxyWithNonce` 调用一律拒绝，不做「尽力解析」。
+const SAFE_V150_FACTORY_HEX: &str = "14f2982d601c9458f93bd70b218933a6f8165e7b";
+const SAFE_V150_SINGLETON_HEX: &str = "ff51a5898e281db6dfc7855790607438df2ca44b";
+const SAFE_V150_SAFE_L2_HEX: &str = "edd160febbd92e350d4d398fb636302fccd67c7e";
+const SAFE_V150_FALLBACK_HEX: &str = "3efcbb83a4a7afcb4f68d501e2c2203a38be77f4";
+/// `keccak256(SafeProxy.creationCode ++ uint256(singleton))`，用于在设备上
+/// 复算 CREATE2 地址并展示给用户。singleton 不同，哈希也不同。
+const SAFE_V150_L1_INIT_CODE_HASH: &str =
+    "9dd695a8d96e2c0f6ede304e13cc2efe754fa353b7389a23340c9317113bc975";
+const SAFE_V150_L2_INIT_CODE_HASH: &str =
+    "c00f8ed2d8e1bacf9a81836a956d9be01fbb50416bce76c09d18859e6bb6d223";
+const SELECTOR_CREATE_PROXY_WITH_NONCE: [u8; 4] = [0x16, 0x88, 0xf0, 0xb9];
+const SELECTOR_SAFE_SETUP: [u8; 4] = [0xb6, 0x3e, 0x80, 0x0d];
+
+/// 合约调用明文解析覆盖的 selector：ERC-20 转账/授权族、EIP-2612 permit、
+/// WETH 存取与 Safe execTransaction。设备侧没有 token 元数据（ticker /
+/// decimals），金额一律展示原始 uint256 十进制，单位换算交给宿主 UI。
+const SELECTOR_ERC20_TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+const SELECTOR_ERC20_TRANSFER_FROM: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
+const SELECTOR_ERC20_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+const SELECTOR_ERC20_INCREASE_ALLOWANCE: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
+const SELECTOR_ERC20_DECREASE_ALLOWANCE: [u8; 4] = [0xa4, 0x57, 0xc2, 0xd7];
+const SELECTOR_EIP2612_PERMIT: [u8; 4] = [0xd5, 0x05, 0xac, 0xc1];
+const SELECTOR_WETH_DEPOSIT: [u8; 4] = [0xd0, 0xe3, 0x0d, 0xb0];
+const SELECTOR_WETH_WITHDRAW: [u8; 4] = [0x2e, 0x1a, 0x7d, 0x4d];
+const SELECTOR_SAFE_EXEC_TRANSACTION: [u8; 4] = [0x6a, 0x76, 0x12, 0x02];
+
+/// 风险 code：宿主据此选固定样式，设备不定义文案。
+const RISK_UNLIMITED_APPROVAL: &str = "eth.unlimited_approval";
+const RISK_DELEGATECALL: &str = "eth.delegatecall";
+const RISK_UNKNOWN_SELECTOR: &str = "eth.unknown_selector";
+const MAX_SAFE_OWNERS: usize = 16;
 
 const DEFAULT_PATH: [u32; 5] = [
     0x8000_002c, // 44'
@@ -142,11 +177,7 @@ pub fn address_from_uncompressed(public_key: &[u8]) -> Option<[u8; 20]> {
 
 /// 官方 `cmd_get_public_key.c` 的响应布局：
 /// `0x41 | 65B 公钥 | 地址长度 | ASCII 地址 | [32B chain code] | 90 00`
-pub fn public_key_response(
-    public_key: &[u8],
-    address: &str,
-    chain_code: Option<&[u8]>,
-) -> Vec<u8> {
+pub fn public_key_response(public_key: &[u8], address: &str, chain_code: Option<&[u8]>) -> Vec<u8> {
     let address_bytes = address.as_bytes();
     let mut out = Vec::with_capacity(1 + 65 + 1 + address_bytes.len() + 32 + 2);
     out.push(0x41);
@@ -256,7 +287,8 @@ impl EthereumModule {
     }
 
     fn handle_apdu(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
-        let apdu = Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
+        let apdu =
+            Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
         if apdu.cla != CLA_ETH {
             return Ok(self.emit(exchange_id, status(sw::CLA_NOT_SUPPORTED)));
         }
@@ -270,10 +302,7 @@ impl EthereumModule {
             return self.handle_eip712(exchange_id, &apdu);
         }
         // 收集续块期间不接受其他命令，避免把半条消息与地址请求搅在一起。
-        if matches!(
-            self.stage,
-            Stage::CollectingPersonal | Stage::CollectingTx
-        ) {
+        if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
             return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
         }
         if apdu.ins != INS_GET_PUBLIC_KEY {
@@ -549,8 +578,7 @@ impl EthereumModule {
                 if rest.len() < 4 {
                     return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
                 }
-                let declared =
-                    u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                let declared = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
                 let chunk = &rest[4..];
                 if declared == 0 || declared > MAX_PERSONAL_MESSAGE || chunk.len() > declared {
                     return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
@@ -582,16 +610,13 @@ impl EthereumModule {
                     return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
                 }
                 let (path, complete, message, declared) = {
-                    let pending = self
-                        .pending
-                        .as_mut()
-                        .ok_or_else(|| AppError::InvalidEvent("collecting without buffer".into()))?;
+                    let pending = self.pending.as_mut().ok_or_else(|| {
+                        AppError::InvalidEvent("collecting without buffer".into())
+                    })?;
                     let buffer = match pending.sign.as_mut() {
                         Some(SignKind::Personal { message }) => message,
                         _ => {
-                            return Err(AppError::InvalidEvent(
-                                "collecting without buffer".into(),
-                            ))
+                            return Err(AppError::InvalidEvent("collecting without buffer".into()))
                         }
                     };
                     if buffer.len() + apdu.data.len() > pending.declared {
@@ -721,11 +746,7 @@ impl EthereumModule {
             None => false,
         };
         if !complete {
-            return Ok(self.emit_state(
-                exchange_id,
-                status(sw::OK),
-                OperationState::Collecting,
-            ));
+            return Ok(self.emit_state(exchange_id, status(sw::OK), OperationState::Collecting));
         }
 
         let tx = match self.tx.take() {
@@ -766,11 +787,7 @@ impl EthereumModule {
     }
 
     /// `E0 0C SIGN_EIP_712_MESSAGE`，只实现 V0 单步（`P2=0x00`）。
-    fn handle_eip712(
-        &mut self,
-        exchange_id: ExchangeId,
-        apdu: &Apdu,
-    ) -> Result<Effect, AppError> {
+    fn handle_eip712(&mut self, exchange_id: ExchangeId, apdu: &Apdu) -> Result<Effect, AppError> {
         if apdu.p1 != P1_FIRST_BLOCK || apdu.p2 != P2_EIP712_V0 {
             // V1 流式形态未实现，明确拒绝而不是误读。
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
@@ -886,6 +903,636 @@ fn parse_tx(bytes: &[u8], typed: bool) -> Option<ParsedTx> {
     })
 }
 
+struct SafeDeployment {
+    predicted_address: [u8; 20],
+    factory: [u8; 20],
+    singleton: [u8; 20],
+    owners: Vec<[u8; 20]>,
+    threshold: usize,
+    fallback_handler: [u8; 20],
+    salt_nonce: Vec<u8>,
+    network: &'static str,
+    native_symbol: &'static str,
+}
+
+enum SafeDeployParse {
+    NotSafe,
+    Invalid,
+    Valid(SafeDeployment),
+}
+
+fn checksum_hex(address: &[u8; 20]) -> String {
+    format!("0x{}", checksum_address(address))
+}
+
+fn is_zero_address(address: &[u8; 20]) -> bool {
+    address.iter().all(|byte| *byte == 0)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_fixed(value: &str, len: usize) -> Option<Vec<u8>> {
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    if hex.len() != len.checked_mul(2)? {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(len);
+    for chunk in bytes.chunks_exact(2) {
+        out.push((hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?);
+    }
+    Some(out)
+}
+
+fn parse_hex_address(value: &str) -> Option<[u8; 20]> {
+    let bytes = parse_hex_fixed(value, 20)?;
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+fn abi_word(data: &[u8], index: usize) -> Option<&[u8]> {
+    let start = index.checked_mul(32)?;
+    let end = start.checked_add(32)?;
+    data.get(start..end)
+}
+
+fn abi_address(word: &[u8]) -> Option<[u8; 20]> {
+    if word.len() != 32 || word[..12].iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&word[12..]);
+    Some(out)
+}
+
+fn abi_usize(word: &[u8]) -> Option<usize> {
+    bytes_to_decimal(word).parse().ok()
+}
+
+fn abi_bytes_at(data: &[u8], offset: usize) -> Option<Vec<u8>> {
+    let head_end = offset.checked_add(32)?;
+    let length = abi_usize(data.get(offset..head_end)?)?;
+    let start = head_end;
+    let end = start.checked_add(length)?;
+    data.get(start..end).map(|slice| slice.to_vec())
+}
+
+fn abi_address_array(data: &[u8], offset: usize) -> Option<Vec<[u8; 20]>> {
+    let head_end = offset.checked_add(32)?;
+    let count = abi_usize(data.get(offset..head_end)?)?;
+    let start = head_end;
+    let end = start.checked_add(count.checked_mul(32)?)?;
+    let mut owners = Vec::with_capacity(count);
+    for chunk in data.get(start..end)?.chunks_exact(32) {
+        owners.push(abi_address(chunk)?);
+    }
+    Some(owners)
+}
+
+/// 合约调用解码结果：通用字段之外追加的字段与风险项。
+struct ContractCall {
+    fields: Vec<Field>,
+    risks: Vec<Risk>,
+}
+
+fn call_field_key(prefix: &str, suffix: &str) -> String {
+    format!("review.field.{prefix}{suffix}")
+}
+
+fn method_field(prefix: &str, method: &str) -> Field {
+    Field {
+        label_key: call_field_key(prefix, "method"),
+        value: FieldValue::Text {
+            value: method.into(),
+        },
+    }
+}
+
+fn text_field(label_key: String, value: String) -> Field {
+    Field {
+        label_key,
+        value: FieldValue::Text { value },
+    }
+}
+
+fn address_field(label_key: String, role: &str, word: &[u8]) -> Option<Field> {
+    let addr = abi_address(word)?;
+    Some(Field {
+        label_key,
+        value: FieldValue::Address {
+            value: checksum_hex(&addr),
+            network: "Ethereum".into(),
+            role: role.into(),
+        },
+    })
+}
+
+fn is_max_uint256(word: &[u8]) -> bool {
+    word.len() == 32 && word.iter().all(|byte| *byte == 0xff)
+}
+
+fn unlimited_approval_risk(method: &str) -> Risk {
+    Risk {
+        code: RISK_UNLIMITED_APPROVAL.into(),
+        severity: RiskLevel::Warning,
+        parameters: vec![("method".into(), method.into())],
+        source: RiskSource::Module,
+    }
+}
+
+fn unknown_selector_risk() -> Risk {
+    Risk {
+        code: RISK_UNKNOWN_SELECTOR.into(),
+        severity: RiskLevel::Warning,
+        parameters: Vec::new(),
+        source: RiskSource::Module,
+    }
+}
+
+/// ERC-20 转账/授权族。`prefix` 为空是外层调用；Safe execTransaction 的
+/// 内层调用用 "inner_"，避免与外层字段同名。金额是原始 uint256 十进制
+/// ——设备没有 token 元数据，不猜 decimals。
+fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<ContractCall> {
+    let mut fields = vec![method_field(prefix, method)];
+    let mut risks = Vec::new();
+    match method {
+        "transfer" => {
+            fields.push(address_field(
+                call_field_key(prefix, "token_recipient"),
+                "recipient",
+                abi_word(args, 0)?,
+            )?);
+            let amount = abi_word(args, 1)?;
+            if is_max_uint256(amount) {
+                risks.push(unlimited_approval_risk(method));
+            }
+            fields.push(text_field(
+                call_field_key(prefix, "token_amount"),
+                bytes_to_decimal(amount),
+            ));
+        }
+        "transferFrom" => {
+            fields.push(address_field(
+                call_field_key(prefix, "owner_from"),
+                "sender",
+                abi_word(args, 0)?,
+            )?);
+            fields.push(address_field(
+                call_field_key(prefix, "token_recipient"),
+                "recipient",
+                abi_word(args, 1)?,
+            )?);
+            fields.push(text_field(
+                call_field_key(prefix, "token_amount"),
+                bytes_to_decimal(abi_word(args, 2)?),
+            ));
+        }
+        "approve" | "increaseAllowance" | "decreaseAllowance" => {
+            fields.push(address_field(
+                call_field_key(prefix, "spender"),
+                "spender",
+                abi_word(args, 0)?,
+            )?);
+            let amount = abi_word(args, 1)?;
+            if method != "decreaseAllowance" && is_max_uint256(amount) {
+                risks.push(unlimited_approval_risk(method));
+            }
+            fields.push(text_field(
+                call_field_key(prefix, "token_amount"),
+                bytes_to_decimal(amount),
+            ));
+        }
+        _ => return None,
+    }
+    Some(ContractCall { fields, risks })
+}
+
+/// EIP-2612 `permit(owner, spender, value, deadline, v, r, s)`：只展示
+/// owner / spender / value / deadline，签名参数不上屏。
+fn decode_permit(args: &[u8]) -> Option<ContractCall> {
+    let mut fields = vec![method_field("", "permit")];
+    let mut risks = Vec::new();
+    fields.push(address_field(
+        call_field_key("", "owner_from"),
+        "owner",
+        abi_word(args, 0)?,
+    )?);
+    fields.push(address_field(
+        call_field_key("", "spender"),
+        "spender",
+        abi_word(args, 1)?,
+    )?);
+    let value = abi_word(args, 2)?;
+    if is_max_uint256(value) {
+        risks.push(unlimited_approval_risk("permit"));
+    }
+    fields.push(text_field(
+        call_field_key("", "token_amount"),
+        bytes_to_decimal(value),
+    ));
+    fields.push(text_field(
+        call_field_key("", "deadline"),
+        bytes_to_decimal(abi_word(args, 3)?),
+    ));
+    Some(ContractCall { fields, risks })
+}
+
+/// WETH 风格的 `deposit()` / `withdraw(uint256)`。
+fn decode_wrap_call(selector: [u8; 4], args: &[u8]) -> Option<ContractCall> {
+    let (method, amount) = match selector {
+        SELECTOR_WETH_DEPOSIT => ("deposit", None),
+        SELECTOR_WETH_WITHDRAW => ("withdraw", Some(abi_word(args, 0)?)),
+        _ => return None,
+    };
+    let mut fields = vec![method_field("", method)];
+    if let Some(word) = amount {
+        fields.push(text_field(
+            call_field_key("", "token_amount"),
+            bytes_to_decimal(word),
+        ));
+    }
+    Some(ContractCall {
+        fields,
+        risks: Vec::new(),
+    })
+}
+
+/// Safe `execTransaction(to, value, data, operation, …)`：外层只解释
+/// to / value / operation；内层 data 命中 ERC-20 族时补 inner_* 字段。
+/// delegatecall 直接给 Critical——目标合约能以本钱包身份行动。
+fn decode_exec_transaction(args: &[u8]) -> Option<ContractCall> {
+    let mut fields = vec![method_field("", "execTransaction")];
+    let mut risks = Vec::new();
+    fields.push(address_field(
+        call_field_key("", "safe_to"),
+        "target",
+        abi_word(args, 0)?,
+    )?);
+    fields.push(text_field(
+        call_field_key("", "safe_value"),
+        bytes_to_decimal(abi_word(args, 1)?),
+    ));
+    let operation = abi_word(args, 3)?.last().copied().unwrap_or(0);
+    fields.push(text_field(
+        call_field_key("", "safe_operation"),
+        match operation {
+            0 => "Call".into(),
+            1 => "DelegateCall".into(),
+            other => format!("Unknown ({other})"),
+        },
+    ));
+    if operation == 1 {
+        risks.push(Risk {
+            code: RISK_DELEGATECALL.into(),
+            severity: RiskLevel::Critical,
+            parameters: vec![("operation".into(), "DelegateCall".into())],
+            source: RiskSource::Module,
+        });
+    }
+    let data_offset = abi_usize(abi_word(args, 2)?)?;
+    let inner = abi_bytes_at(args, data_offset)?;
+    if let Some(inner_call) = decode_erc20_family(&inner, "inner_") {
+        fields.extend(inner_call.fields);
+    }
+    Some(ContractCall { fields, risks })
+}
+
+fn decode_erc20_family(data: &[u8], prefix: &str) -> Option<ContractCall> {
+    if data.len() < 4 {
+        return None;
+    }
+    let selector = [data[0], data[1], data[2], data[3]];
+    let args = &data[4..];
+    match selector {
+        SELECTOR_ERC20_TRANSFER => decode_token_call("transfer", args, prefix),
+        SELECTOR_ERC20_TRANSFER_FROM => decode_token_call("transferFrom", args, prefix),
+        SELECTOR_ERC20_APPROVE => decode_token_call("approve", args, prefix),
+        SELECTOR_ERC20_INCREASE_ALLOWANCE => decode_token_call("increaseAllowance", args, prefix),
+        SELECTOR_ERC20_DECREASE_ALLOWANCE => decode_token_call("decreaseAllowance", args, prefix),
+        _ => None,
+    }
+}
+
+/// 顶层入口：识别已知合约调用；未命中的返回 None，调用方保留原始
+/// data 视图并把 parse_status 降为 Partial。
+fn decode_contract_call(data: &[u8]) -> Option<ContractCall> {
+    if data.len() < 4 {
+        return None;
+    }
+    let selector = [data[0], data[1], data[2], data[3]];
+    let args = &data[4..];
+    if let Some(call) = decode_erc20_family(data, "") {
+        return Some(call);
+    }
+    match selector {
+        SELECTOR_EIP2612_PERMIT => decode_permit(args),
+        SELECTOR_WETH_DEPOSIT | SELECTOR_WETH_WITHDRAW => decode_wrap_call(selector, args),
+        SELECTOR_SAFE_EXEC_TRANSACTION => decode_exec_transaction(args),
+        _ => None,
+    }
+}
+
+fn safe_chain_profile(chain_id: u64) -> Option<(&'static str, &'static str, &'static str)> {
+    match chain_id {
+        1 => Some(("Ethereum", "ETH", SAFE_V150_SINGLETON_HEX)),
+        8453 => Some(("Base", "ETH", SAFE_V150_SAFE_L2_HEX)),
+        42161 => Some(("Arbitrum One", "ETH", SAFE_V150_SAFE_L2_HEX)),
+        56 => Some(("BNB Chain", "BNB", SAFE_V150_SAFE_L2_HEX)),
+        _ => None,
+    }
+}
+
+/// 只识别「canonical v1.5.0 factory + createProxyWithNonce」。
+/// 目标地址是 factory 但结构不合法时返回 Invalid，调用方必须拒绝签名，
+/// 不能退回成原始 data 的盲签视图。
+fn parse_safe_deployment(parsed: &ParsedTx) -> SafeDeployParse {
+    let target = parsed
+        .to
+        .strip_prefix("0x")
+        .unwrap_or(&parsed.to)
+        .to_ascii_lowercase();
+    if target != SAFE_V150_FACTORY_HEX {
+        return SafeDeployParse::NotSafe;
+    }
+    if parsed.data.len() < 4 || parsed.data[..4] != SELECTOR_CREATE_PROXY_WITH_NONCE {
+        return SafeDeployParse::Invalid;
+    }
+    if parsed.value != "0" {
+        return SafeDeployParse::Invalid;
+    }
+    let Some(chain_id) = parsed.chain_id else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some((network, native_symbol, expected_singleton)) = safe_chain_profile(chain_id) else {
+        return SafeDeployParse::Invalid;
+    };
+
+    let args = &parsed.data[4..];
+    let Some(singleton_word) = abi_word(args, 0) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(singleton) = abi_address(singleton_word) else {
+        return SafeDeployParse::Invalid;
+    };
+    if hex_lower(&singleton) != expected_singleton {
+        return SafeDeployParse::Invalid;
+    }
+    let Some(initializer_offset) = abi_word(args, 1).and_then(abi_usize) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(salt_nonce) = abi_word(args, 2).map(|word| word.to_vec()) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(initializer) = abi_bytes_at(args, initializer_offset) else {
+        return SafeDeployParse::Invalid;
+    };
+
+    if initializer.len() < 4 || initializer[..4] != SELECTOR_SAFE_SETUP {
+        return SafeDeployParse::Invalid;
+    }
+    let setup = &initializer[4..];
+    let Some(owners_offset) = abi_word(setup, 0).and_then(abi_usize) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(threshold) = abi_word(setup, 1).and_then(abi_usize) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(module_target) = abi_word(setup, 2).and_then(abi_address) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(module_data_offset) = abi_word(setup, 3).and_then(abi_usize) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(fallback_handler) = abi_word(setup, 4).and_then(abi_address) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(payment_token) = abi_word(setup, 5).and_then(abi_address) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(payment) = abi_word(setup, 6) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(payment_receiver) = abi_word(setup, 7).and_then(abi_address) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(owners) = abi_address_array(setup, owners_offset) else {
+        return SafeDeployParse::Invalid;
+    };
+    let Some(module_data) = abi_bytes_at(setup, module_data_offset) else {
+        return SafeDeployParse::Invalid;
+    };
+
+    if !is_zero_address(&module_target) || !module_data.is_empty() {
+        return SafeDeployParse::Invalid;
+    }
+    if !is_zero_address(&payment_token)
+        || !is_zero_address(&payment_receiver)
+        || payment.iter().any(|byte| *byte != 0)
+    {
+        return SafeDeployParse::Invalid;
+    }
+    if !is_zero_address(&fallback_handler) && hex_lower(&fallback_handler) != SAFE_V150_FALLBACK_HEX
+    {
+        return SafeDeployParse::Invalid;
+    }
+    if owners.is_empty() || owners.len() > MAX_SAFE_OWNERS {
+        return SafeDeployParse::Invalid;
+    }
+    if threshold == 0 || threshold > owners.len() {
+        return SafeDeployParse::Invalid;
+    }
+    for (index, owner) in owners.iter().enumerate() {
+        if owners[..index]
+            .iter()
+            .any(|other| hex_lower(other) == hex_lower(owner))
+        {
+            return SafeDeployParse::Invalid;
+        }
+    }
+
+    let Some(factory) = parse_hex_address(&parsed.to) else {
+        return SafeDeployParse::Invalid;
+    };
+    let init_code_hash_hex = if chain_id == 1 {
+        SAFE_V150_L1_INIT_CODE_HASH
+    } else {
+        SAFE_V150_L2_INIT_CODE_HASH
+    };
+    let Some(init_code_hash) = parse_hex_fixed(init_code_hash_hex, 32) else {
+        return SafeDeployParse::Invalid;
+    };
+    let initializer_hash = open_ledger_crypto::keccak256::hash(&initializer);
+    let mut salt_input = Vec::with_capacity(64);
+    salt_input.extend_from_slice(&initializer_hash);
+    salt_input.extend_from_slice(&salt_nonce);
+    let salt = open_ledger_crypto::keccak256::hash(&salt_input);
+    let mut create2_input = Vec::with_capacity(85);
+    create2_input.push(0xff);
+    create2_input.extend_from_slice(&factory);
+    create2_input.extend_from_slice(&salt);
+    create2_input.extend_from_slice(&init_code_hash);
+    let predicted_hash = open_ledger_crypto::keccak256::hash(&create2_input);
+    let mut predicted_address = [0u8; 20];
+    predicted_address.copy_from_slice(&predicted_hash[12..]);
+
+    SafeDeployParse::Valid(SafeDeployment {
+        predicted_address,
+        factory,
+        singleton,
+        owners,
+        threshold,
+        fallback_handler,
+        salt_nonce,
+        network,
+        native_symbol,
+    })
+}
+
+fn safe_deploy_review(
+    address: &str,
+    path: &[u32],
+    parsed: &ParsedTx,
+    deployment: SafeDeployment,
+    digest: &[u8],
+) -> ReviewRequest {
+    let network = deployment.network.to_string();
+    let mut fields = vec![
+        Field {
+            label_key: "review.field.safe_version".into(),
+            value: FieldValue::Text {
+                value: "1.5.0".into(),
+            },
+        },
+        Field {
+            label_key: "review.field.safe_address".into(),
+            value: FieldValue::Address {
+                value: checksum_hex(&deployment.predicted_address),
+                network: network.clone(),
+                role: "safe".into(),
+            },
+        },
+        Field {
+            label_key: "review.field.safe_factory".into(),
+            value: FieldValue::Address {
+                value: checksum_hex(&deployment.factory),
+                network: network.clone(),
+                role: "factory".into(),
+            },
+        },
+        Field {
+            label_key: "review.field.safe_singleton".into(),
+            value: FieldValue::Address {
+                value: checksum_hex(&deployment.singleton),
+                network: network.clone(),
+                role: "singleton".into(),
+            },
+        },
+        Field {
+            label_key: "review.field.safe_threshold".into(),
+            value: FieldValue::Text {
+                value: format!("{} / {}", deployment.threshold, deployment.owners.len()),
+            },
+        },
+    ];
+    for owner in &deployment.owners {
+        fields.push(Field {
+            label_key: "review.field.safe_owner".into(),
+            value: FieldValue::Address {
+                value: checksum_hex(owner),
+                network: network.clone(),
+                role: "owner".into(),
+            },
+        });
+    }
+    fields.push(Field {
+        label_key: "review.field.safe_fallback_handler".into(),
+        value: if is_zero_address(&deployment.fallback_handler) {
+            FieldValue::Text {
+                value: "None".into(),
+            }
+        } else {
+            FieldValue::Address {
+                value: checksum_hex(&deployment.fallback_handler),
+                network: network.clone(),
+                role: "fallback_handler".into(),
+            }
+        },
+    });
+    fields.push(Field {
+        label_key: "review.field.safe_salt_nonce".into(),
+        value: FieldValue::Text {
+            value: bytes_to_decimal(&deployment.salt_nonce),
+        },
+    });
+    fields.push(Field {
+        label_key: "review.field.value".into(),
+        value: FieldValue::Amount {
+            raw: "0".into(),
+            decimals: 18,
+            asset: deployment.native_symbol.into(),
+            ticker: Some(deployment.native_symbol.into()),
+        },
+    });
+    fields.push(Field {
+        label_key: "review.field.gas".into(),
+        value: FieldValue::Text {
+            value: parsed.gas.clone(),
+        },
+    });
+    fields.push(Field {
+        label_key: "review.field.gas_price".into(),
+        value: FieldValue::Amount {
+            raw: parsed.gas_price.clone(),
+            decimals: 18,
+            asset: deployment.native_symbol.into(),
+            ticker: Some(deployment.native_symbol.into()),
+        },
+    });
+    fields.push(Field {
+        label_key: "review.field.nonce".into(),
+        value: FieldValue::Text {
+            value: parsed.nonce.clone(),
+        },
+    });
+
+    ReviewRequest {
+        document: ReviewDocument {
+            operation: OperationKind::Transaction,
+            network: NetworkId {
+                name: network,
+                chain_id: parsed.chain_id,
+            },
+            account: Some(format!("0x{address}")),
+            sections: vec![ReviewSection {
+                title_key: "review.section.safe_deploy".into(),
+                fields,
+            }],
+            risks: vec![],
+            parse_status: ParseStatus::Complete,
+        },
+        action: ReviewAction::Sign(SignPlan::single(SignOperation {
+            operation_id: 1,
+            derivation_scheme: DerivationScheme::Bip32Secp256k1,
+            curve: Curve::Secp256k1,
+            path: path.to_vec(),
+            scheme: SignScheme::EcdsaPrehash {
+                digest_len: 32,
+                low_s: true,
+            },
+            input: digest.to_vec(),
+            public_parameters: vec![("payload_hex".into(), parsed.data.clone())],
+        })),
+    }
+}
+
 fn transaction_review(
     address: &str,
     path: &[u32],
@@ -895,46 +1542,67 @@ fn transaction_review(
     let parsed = parse_tx(bytes, typed)?;
     let digest = open_ledger_crypto::keccak256::hash(bytes);
 
-    let mut fields = vec![
-        Field {
-            label_key: "review.field.to".into(),
-            value: FieldValue::Address {
-                value: parsed.to.clone(),
-                network: "Ethereum".into(),
-                role: "recipient".into(),
-            },
+    match parse_safe_deployment(&parsed) {
+        SafeDeployParse::Valid(deployment) => {
+            return Some(safe_deploy_review(
+                address, path, &parsed, deployment, &digest,
+            ))
+        }
+        SafeDeployParse::Invalid => return None,
+        SafeDeployParse::NotSafe => {}
+    }
+
+    let mut fields = vec![Field {
+        label_key: "review.field.to".into(),
+        value: FieldValue::Address {
+            value: parsed.to.clone(),
+            network: "Ethereum".into(),
+            role: "recipient".into(),
         },
-        Field {
-            label_key: "review.field.value".into(),
-            value: FieldValue::Amount {
-                raw: parsed.value.clone(),
-                decimals: 18,
-                asset: "ETH".into(),
-                ticker: Some("ETH".into()),
-            },
+    }];
+    let mut risks = Vec::new();
+    let mut parse_status = ParseStatus::Complete;
+    match decode_contract_call(&parsed.data) {
+        Some(call) => {
+            fields.extend(call.fields);
+            risks.extend(call.risks);
+        }
+        None if !parsed.data.is_empty() => {
+            parse_status = ParseStatus::Partial;
+            risks.push(unknown_selector_risk());
+        }
+        None => {}
+    }
+    fields.push(Field {
+        label_key: "review.field.value".into(),
+        value: FieldValue::Amount {
+            raw: parsed.value.clone(),
+            decimals: 18,
+            asset: "ETH".into(),
+            ticker: Some("ETH".into()),
         },
-        Field {
-            label_key: "review.field.gas".into(),
-            value: FieldValue::Text {
-                value: parsed.gas.clone(),
-            },
+    });
+    fields.push(Field {
+        label_key: "review.field.gas".into(),
+        value: FieldValue::Text {
+            value: parsed.gas.clone(),
         },
-        Field {
-            label_key: "review.field.gas_price".into(),
-            value: FieldValue::Amount {
-                raw: parsed.gas_price.clone(),
-                decimals: 18,
-                asset: "ETH".into(),
-                ticker: Some("ETH".into()),
-            },
+    });
+    fields.push(Field {
+        label_key: "review.field.gas_price".into(),
+        value: FieldValue::Amount {
+            raw: parsed.gas_price.clone(),
+            decimals: 18,
+            asset: "ETH".into(),
+            ticker: Some("ETH".into()),
         },
-        Field {
-            label_key: "review.field.nonce".into(),
-            value: FieldValue::Text {
-                value: parsed.nonce.clone(),
-            },
+    });
+    fields.push(Field {
+        label_key: "review.field.nonce".into(),
+        value: FieldValue::Text {
+            value: parsed.nonce.clone(),
         },
-    ];
+    });
     if !parsed.data.is_empty() {
         fields.push(Field {
             label_key: "review.field.data".into(),
@@ -956,8 +1624,8 @@ fn transaction_review(
                 title_key: "review.section.transaction".into(),
                 fields,
             }],
-            risks: vec![],
-            parse_status: ParseStatus::Complete,
+            risks,
+            parse_status,
         },
         action: ReviewAction::Sign(SignPlan::single(SignOperation {
             operation_id: 1,
@@ -1120,10 +1788,7 @@ impl ChainApp for EthereumModule {
             Event::Delivered { .. } => {
                 // 多块收集还在进行：本轮的 9000 已送出，但不能结束会话，
                 // 否则下一块无处可去。
-                if matches!(
-                    self.stage,
-                    Stage::CollectingPersonal | Stage::CollectingTx
-                ) {
+                if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
                     return Ok(Effect::AwaitInput);
                 }
                 Ok(Effect::Finished {

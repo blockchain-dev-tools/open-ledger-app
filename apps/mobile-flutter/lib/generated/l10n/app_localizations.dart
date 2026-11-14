@@ -2243,6 +2243,60 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Signing failed. Nothing was sent to the host.'**
   String get keystoneErrorSigning;
+
+  /// No description provided for @safeDeployment.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe Deployment'**
+  String get safeDeployment;
+
+  /// No description provided for @safeVersion.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe version'**
+  String get safeVersion;
+
+  /// No description provided for @safeAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe address'**
+  String get safeAddress;
+
+  /// No description provided for @safeFactory.
+  ///
+  /// In en, this message translates to:
+  /// **'Factory'**
+  String get safeFactory;
+
+  /// No description provided for @safeSingleton.
+  ///
+  /// In en, this message translates to:
+  /// **'Singleton'**
+  String get safeSingleton;
+
+  /// No description provided for @safeThreshold.
+  ///
+  /// In en, this message translates to:
+  /// **'Threshold'**
+  String get safeThreshold;
+
+  /// No description provided for @safeOwner.
+  ///
+  /// In en, this message translates to:
+  /// **'Owner'**
+  String get safeOwner;
+
+  /// No description provided for @safeFallbackHandler.
+  ///
+  /// In en, this message translates to:
+  /// **'Fallback handler'**
+  String get safeFallbackHandler;
+
+  /// No description provided for @safeSaltNonce.
+  ///
+  /// In en, this message translates to:
+  /// **'Salt nonce'**
+  String get safeSaltNonce;
 }
 
 class _AppLocalizationsDelegate

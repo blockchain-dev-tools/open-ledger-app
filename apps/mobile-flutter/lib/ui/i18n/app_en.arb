@@ -470,5 +470,14 @@
   "keystoneErrorUnexpectedQr": "That QR code is not a Keystone signing request.",
   "keystoneErrorInvalidRequest": "This signing request could not be parsed.",
   "keystoneErrorCodecUnavailable": "QR support is unavailable in this build.",
-  "keystoneErrorSigning": "Signing failed. Nothing was sent to the host."
+  "keystoneErrorSigning": "Signing failed. Nothing was sent to the host.",
+  "safeDeployment": "Safe Deployment",
+  "safeVersion": "Safe version",
+  "safeAddress": "Safe address",
+  "safeFactory": "Factory",
+  "safeSingleton": "Singleton",
+  "safeThreshold": "Threshold",
+  "safeOwner": "Owner",
+  "safeFallbackHandler": "Fallback handler",
+  "safeSaltNonce": "Salt nonce"
 }

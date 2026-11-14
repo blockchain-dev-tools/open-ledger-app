@@ -11,3 +11,4 @@ rlp = { workspace = true }
 [dev-dependencies]
 chain-app-runtime = { path = "../chain-app-runtime" }
 open-ledger-biz = { path = "../open-ledger-biz" }
+hex = { workspace = true }

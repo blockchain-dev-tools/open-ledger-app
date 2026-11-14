@@ -113,6 +113,8 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
     switch (type) {
       case 'eth_tx':
         return _buildEthTxDetails(parsed);
+      case 'safe_deploy':
+        return _buildSafeDeployDetails(parsed);
       case 'personal_msg':
         return _buildPersonalMsgDetails(parsed);
       case 'bitcoin_tx':
@@ -187,9 +189,18 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
   }
 
   Widget _buildEthTxDetails(Map<String, dynamic> data) {
+    final riskLines = data['riskLines'] as List<dynamic>? ?? const [];
     return _card(
       Column(
         children: [
+          // 设备解码器给出的风险提示（无限授权 / delegatecall / 未知调用）
+          // 排在卡片最顶部，先于常规字段。
+          for (final line in riskLines) ...[
+            _hpad(_riskLine(line as String)),
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+          ],
           _hpad(_detailRow(c, AppLocalizations.of(context)!.chain,
               TxDetailsCard.chainName(data['chainId'] as String? ?? '0'))),
           const SizedBox(height: 10),
@@ -609,6 +620,34 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
     );
   }
 
+  /// Risk banner from the device decoder. Critical (delegatecall) renders in
+  /// the error color; warnings keep the body color — the `[WARNING]` prefix
+  /// carries the level, keeping the palette inside ColorTokens.
+  Widget _riskLine(String line) {
+    final critical = line.startsWith('[HIGH RISK]');
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          Icons.warning_amber_rounded,
+          size: 15,
+          color: critical ? c.error : c.text.withAlpha(150),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: SelectableText(
+            line,
+            style: TextStyle(
+              color: critical ? c.error : c.text,
+              fontSize: 12,
+              fontWeight: critical ? FontWeight.w600 : FontWeight.normal,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   /// Format a raw integer string with N decimal places.
   /// "1000000000000000000" / 18 → "1.0"
   String _formatWithDecimals(String raw, int decimals) {
@@ -627,8 +666,113 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
     if (name == 'amount') return AppLocalizations.of(context)!.amount;
     if (name == 'from') return 'From';
     if (name == 'to') return 'To';
+    if (name == 'owner') return 'Owner';
+    if (name == 'deadline') return 'Deadline';
+    if (name == 'operation') return 'Operation';
+    if (name == 'value') return 'Value';
+    // Safe execTransaction 的内层调用（Rust 以 inner_ 前缀区分外层字段）。
+    if (name == 'inner_method') return 'Inner call';
+    if (name == 'inner_from') return 'Inner from';
+    if (name == 'inner_to') return 'Inner to';
+    if (name == 'inner_spender') return 'Inner spender';
+    if (name == 'inner_amount') return 'Inner amount';
     if (name.isEmpty) return '';
     return name[0].toUpperCase() + name.substring(1);
+  }
+
+  String _safeDeployLabel(String key, AppLocalizations l10n) {
+    return switch (key) {
+      'review.field.safe_version' => l10n.safeVersion,
+      'review.field.safe_address' => l10n.safeAddress,
+      'review.field.safe_factory' => l10n.safeFactory,
+      'review.field.safe_singleton' => l10n.safeSingleton,
+      'review.field.safe_threshold' => l10n.safeThreshold,
+      'review.field.safe_owner' => l10n.safeOwner,
+      'review.field.safe_fallback_handler' => l10n.safeFallbackHandler,
+      'review.field.safe_salt_nonce' => l10n.safeSaltNonce,
+      'review.field.value' => l10n.value,
+      'review.field.gas' => l10n.gasLimit,
+      'review.field.gas_price' => l10n.maxFee,
+      'review.field.nonce' => l10n.nonce,
+      _ => key,
+    };
+  }
+
+  /// Safe v1.5.0 部署审阅：字段由设备端解码后按顺序给出，重复的 owner
+  /// 标签在这里编号，避免被 Map 覆盖。
+  Widget _buildSafeDeployDetails(Map<String, dynamic> data) {
+    final l10n = AppLocalizations.of(context)!;
+    final fields = data['fields'] as List<dynamic>? ?? const [];
+    final children = <Widget>[];
+    var ownerIndex = 0;
+
+    void addRow(Widget row) {
+      if (children.isNotEmpty) {
+        children.add(const SizedBox(height: 10));
+        children.add(_divider());
+        children.add(const SizedBox(height: 10));
+      }
+      children.add(_hpad(row));
+    }
+
+    for (final raw in fields) {
+      if (raw is! Map) continue;
+      final key = raw['key'] as String? ?? '';
+      final value = raw['value'] as String? ?? '';
+      var label = _safeDeployLabel(key, l10n);
+      if (key == 'review.field.safe_owner') {
+        ownerIndex += 1;
+        label = '$label #$ownerIndex';
+      }
+      addRow(_safeDeployRow(label, value));
+    }
+
+    return _card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _hpad(
+            Text(
+              l10n.safeDeployment,
+              style: TextStyle(
+                color: c.primary,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          ...children,
+        ],
+      ),
+    );
+  }
+
+  Widget _safeDeployRow(String label, String value) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 96,
+          child: Text(
+            label,
+            style: _labelStyle(12),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: SelectableText(
+            value,
+            style: TextStyle(
+              color: c.text,
+              fontSize: 12,
+              fontFamily: 'monospace',
+            ),
+            textAlign: TextAlign.right,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildPersonalMsgDetails(Map<String, dynamic> data, {String? title}) {

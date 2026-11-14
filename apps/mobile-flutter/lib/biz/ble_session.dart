@@ -513,6 +513,8 @@ class BleSession {
     switch (review.sectionKind) {
       case 'review.section.transaction':
         return 'eth_tx';
+      case 'review.section.safe_deploy':
+        return 'eth_tx';
       case 'review.section.eip712':
         return 'eip712';
       case 'review.section.bitcoin':
@@ -542,6 +544,39 @@ class BleSession {
           'gasPrice': fields['review.field.gas_price'] ?? '0',
           'nonce': fields['review.field.nonce'] ?? '0',
           'data': data.isEmpty || data.startsWith('0x') ? data : '0x$data',
+          'action': _ethActionFromReview(fields),
+          'riskLines': _ethRiskLines(review.document),
+        };
+      case 'review.section.safe_deploy':
+        // Safe 部署的字段顺序由 Rust 决定（factory → singleton → threshold →
+        // owners → fallback → salt → gas）。重复的 owner 标签不能走 Map。
+        final entries = <Map<String, String>>[];
+        for (final section in review.document['sections'] as List? ?? const []) {
+          if (section is! Map) continue;
+          final fields = section['fields'];
+          if (fields is! List) continue;
+          for (final field in fields) {
+            if (field is! Map) continue;
+            final label = field['label_key'];
+            final value = field['value'];
+            if (label is! String || value is! Map) continue;
+            final String? text = switch (value['type']) {
+              'amount' || 'fee' => value['raw'] as String?,
+              'bytes' || 'text' || 'address' => value['value'] as String?,
+              _ => null,
+            };
+            if (text == null) continue;
+            entries.add({
+              'key': label,
+              'value': text,
+              'type': value['type'] as String? ?? 'text',
+            });
+          }
+        }
+        return {
+          'type': 'safe_deploy',
+          'fields': entries,
+          'messageHex': review.payloadHex,
         };
       case 'review.section.eip712':
         return {
@@ -754,6 +789,96 @@ class BleSession {
       'tron.sign_by_hash' => '$prefix Blind signing: only a transaction hash is provided',
       _ => null,
     };
+  }
+
+  /// Ethereum 交易风险项 → 确认页上的一行提示。风险由 Rust 解码器
+  /// （chain-app-ethereum）给出 code，文案映射在这里。
+  static List<String> _ethRiskLines(Map<String, dynamic> document) {
+    final risks = document['risks'];
+    if (risks is! List) return const [];
+    final lines = <String>[];
+    for (final risk in risks) {
+      if (risk is! Map) continue;
+      final line = _ethRiskLine(risk);
+      if (line != null) lines.add(line);
+    }
+    return lines;
+  }
+
+  /// 与 [_tronRiskLine] 同构：severity 由 FFI 渲染成小写字符串。
+  static String? _ethRiskLine(Map<dynamic, dynamic> risk) {
+    final prefix = risk['severity'] == 'critical' ? '[HIGH RISK]' : '[WARNING]';
+    return switch (risk['code']) {
+      'eth.unlimited_approval' =>
+        '$prefix Unlimited approval — the spender can move the full token balance',
+      'eth.delegatecall' =>
+        '$prefix DelegateCall — the target contract can act as this wallet',
+      'eth.unknown_selector' =>
+        '$prefix Unrecognized contract call — verify the target and call value',
+      _ => null,
+    };
+  }
+
+  /// 合约调用的结构化 action。字段键与 Rust 解码器（chain-app-ethereum
+  /// `decode_contract_call`）的 label_key 一一对应；金额是原始 uint256
+  /// 十进制，type 标成 uint256 让卡片自己调 decimals。没有解码出的方法
+  /// （unknown selector / 空 data）返回 `null`。
+  static Map<String, dynamic>? _ethActionFromReview(Map<String, String> fields) {
+    final method = fields['review.field.method'];
+    if (method == null) return null;
+    Map<String, String>? param(String name, String type, String key) {
+      final value = fields['review.field.$key'];
+      if (value == null || value.isEmpty) return null;
+      return {'name': name, 'type': type, 'value': value};
+    }
+
+    List<Map<String, String>>? params;
+    switch (method) {
+      case 'transfer':
+        params = [
+          param('to', 'address', 'token_recipient'),
+          param('amount', 'uint256', 'token_amount'),
+        ].nonNulls.toList();
+      case 'transferFrom':
+        params = [
+          param('from', 'address', 'owner_from'),
+          param('to', 'address', 'token_recipient'),
+          param('amount', 'uint256', 'token_amount'),
+        ].nonNulls.toList();
+      case 'approve' || 'increaseAllowance' || 'decreaseAllowance':
+        params = [
+          param('spender', 'address', 'spender'),
+          param('amount', 'uint256', 'token_amount'),
+        ].nonNulls.toList();
+      case 'permit':
+        params = [
+          param('owner', 'address', 'owner_from'),
+          param('spender', 'address', 'spender'),
+          param('amount', 'uint256', 'token_amount'),
+          param('deadline', 'uint256', 'deadline'),
+        ].nonNulls.toList();
+      case 'deposit':
+        params = const [];
+      case 'withdraw':
+        params = [
+          param('amount', 'uint256', 'token_amount'),
+        ].nonNulls.toList();
+      case 'execTransaction':
+        params = [
+          param('to', 'address', 'safe_to'),
+          param('value', 'uint256', 'safe_value'),
+          param('operation', 'string', 'safe_operation'),
+          // Safe 内层调用命中 ERC-20 族时 Rust 补 inner_* 字段。
+          param('inner_method', 'string', 'inner_method'),
+          param('inner_from', 'address', 'inner_owner_from'),
+          param('inner_to', 'address', 'inner_token_recipient'),
+          param('inner_spender', 'address', 'inner_spender'),
+          param('inner_amount', 'uint256', 'inner_token_amount'),
+        ].nonNulls.toList();
+      default:
+        return null;
+    }
+    return {'method': method, 'params': params};
   }
 
   /// `label_key` → display value: text/address/bytes carry `value`, amounts and

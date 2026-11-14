@@ -678,6 +678,125 @@ void main() {
       expect(req.parsedData!['to'], '0xdef');
     });
 
+    test('a decoded ERC-20 review carries the action and risk lines',
+        () async {
+      chainHost.reply = ChainHostReview(
+        reviewId: 9,
+        address: '0xabc',
+        path: "m/44'/60'/0'/0/0",
+        network: 'ethereum',
+        actionType: 'sign',
+        payloadHex: 'f86c',
+        document: const {
+          'sections': [
+            {
+              'title_key': 'review.section.transaction',
+              'fields': [
+                {
+                  'label_key': 'review.field.to',
+                  'value': {
+                    'type': 'address',
+                    'value': '0x7777777777777777777777777777777777777777',
+                  },
+                },
+                {
+                  'label_key': 'review.field.method',
+                  'value': {'type': 'text', 'value': 'approve'},
+                },
+                {
+                  'label_key': 'review.field.spender',
+                  'value': {
+                    'type': 'address',
+                    'value': '0x9999999999999999999999999999999999999999',
+                  },
+                },
+                {
+                  'label_key': 'review.field.token_amount',
+                  'value': {'type': 'text', 'value': '5000000'},
+                },
+              ],
+            },
+          ],
+          'risks': [
+            {
+              'code': 'eth.unlimited_approval',
+              'severity': 'warning',
+              'source': 'module',
+            },
+          ],
+        },
+      );
+
+      signConfirmation.onRequestPending = () {};
+
+      await session.onApduCommand(ethSign().toBytes(), 'seed-hex');
+
+      final parsed = signConfirmation.pendingRequest!.parsedData!;
+      expect(parsed['action'], {
+        'method': 'approve',
+        'params': [
+          {
+            'name': 'spender',
+            'type': 'address',
+            'value': '0x9999999999999999999999999999999999999999',
+          },
+          {'name': 'amount', 'type': 'uint256', 'value': '5000000'},
+        ],
+      });
+      expect(parsed['riskLines'], [
+        '[WARNING] Unlimited approval — the spender can move the full token balance',
+      ]);
+    });
+
+    test('an unknown contract call keeps the raw data and warns', () async {
+      chainHost.reply = ChainHostReview(
+        reviewId: 10,
+        address: '0xabc',
+        path: "m/44'/60'/0'/0/0",
+        network: 'ethereum',
+        actionType: 'sign',
+        payloadHex: 'f86c',
+        document: const {
+          'sections': [
+            {
+              'title_key': 'review.section.transaction',
+              'fields': [
+                {
+                  'label_key': 'review.field.to',
+                  'value': {
+                    'type': 'address',
+                    'value': '0x7777777777777777777777777777777777777777',
+                  },
+                },
+                {
+                  'label_key': 'review.field.data',
+                  'value': {'type': 'bytes', 'value': 'deadbeef'},
+                },
+              ],
+            },
+          ],
+          'risks': [
+            {
+              'code': 'eth.unknown_selector',
+              'severity': 'warning',
+              'source': 'module',
+            },
+          ],
+        },
+      );
+
+      signConfirmation.onRequestPending = () {};
+
+      await session.onApduCommand(ethSign().toBytes(), 'seed-hex');
+
+      final parsed = signConfirmation.pendingRequest!.parsedData!;
+      expect(parsed['action'], isNull);
+      expect(parsed['data'], '0xdeadbeef');
+      expect(parsed['riskLines'], [
+        '[WARNING] Unrecognized contract call — verify the target and call value',
+      ]);
+    });
+
     test('an address review parks a pending address request', () async {
       chainHost.reply = const ChainHostReview(
         reviewId: 11,

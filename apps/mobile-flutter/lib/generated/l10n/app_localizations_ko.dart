@@ -1129,4 +1129,31 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get keystoneErrorSigning => '서명에 실패했습니다. 호스트로 아무것도 전송하지 않았습니다.';
+
+  @override
+  String get safeDeployment => 'Safe 배포';
+
+  @override
+  String get safeVersion => 'Safe 버전';
+
+  @override
+  String get safeAddress => 'Safe 주소';
+
+  @override
+  String get safeFactory => '팩토리';
+
+  @override
+  String get safeSingleton => '싱글턴';
+
+  @override
+  String get safeThreshold => '임계값';
+
+  @override
+  String get safeOwner => '소유자';
+
+  @override
+  String get safeFallbackHandler => '폴백 핸들러';
+
+  @override
+  String get safeSaltNonce => '솔트 논스';
 }

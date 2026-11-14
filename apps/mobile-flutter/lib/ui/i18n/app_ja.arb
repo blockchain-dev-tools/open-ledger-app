@@ -410,5 +410,14 @@
   "keystoneErrorUnexpectedQr": "この QR コードは Keystone の署名リクエストではありません。",
   "keystoneErrorInvalidRequest": "この署名リクエストを解析できませんでした。",
   "keystoneErrorCodecUnavailable": "このビルドでは QR を利用できません。",
-  "keystoneErrorSigning": "署名に失敗しました。ホストには何も送信していません。"
+  "keystoneErrorSigning": "署名に失敗しました。ホストには何も送信していません。",
+  "safeDeployment": "Safe デプロイ",
+  "safeVersion": "Safe バージョン",
+  "safeAddress": "Safe アドレス",
+  "safeFactory": "ファクトリー",
+  "safeSingleton": "シングルトン",
+  "safeThreshold": "しきい値",
+  "safeOwner": "オーナー",
+  "safeFallbackHandler": "フォールバックハンドラー",
+  "safeSaltNonce": "ソルトノンス"
 }
