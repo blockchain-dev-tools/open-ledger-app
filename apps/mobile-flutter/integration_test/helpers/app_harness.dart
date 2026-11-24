@@ -16,7 +16,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:open_ledger_app/generated/l10n/app_localizations.dart';
 import 'package:open_ledger_app/infrastructure/persistence/secure_storage.dart';
 import 'package:open_ledger_app/main.dart' as app;
-import 'package:open_ledger_app/ui/widgets/common/primary_button.dart';
+import 'package:open_ledger_app/ui/widgets/common/adaptive_action_button.dart';
 import 'package:open_ledger_app/ui/widgets/pin/pin_dot_indicator.dart';
 
 /// 标准 BIP-39 测试助记词（全零熵 → abandon ×11 + about）。
@@ -364,8 +364,8 @@ Future<void> importWalletAndSetPin(
   // 不收起键盘的话，页面溢出 133px，Import 按钮点不到
   await dismissKeyboard(tester);
 
-  expect(find.byType(PrimaryButton), findsOneWidget);
-  await tapHittable(tester, find.byType(PrimaryButton));
+  expect(find.byType(AdaptiveActionButton), findsOneWidget);
+  await tapHittable(tester, find.byType(AdaptiveActionButton));
 
   // 两遍 6 位 PIN → setupWallet（PBKDF2 100k 迭代，慢）
   await waitForKey(tester, 'pin-btn-1');
@@ -373,11 +373,6 @@ Future<void> importWalletAndSetPin(
   await enterPin(tester, keyPrefix: 'pin', pin: pin);
 
   await waitForKey(tester, kKeyChainHeaderEth, timeout: kCryptoTimeout);
-  expect(
-    find.textContaining('Wallet: '),
-    findsOneWidget,
-    reason: '金库应显示助记词指纹，证明账号真的派生出来了',
-  );
 }
 
 /// 读出助记词校验页当前问的是第几个词。

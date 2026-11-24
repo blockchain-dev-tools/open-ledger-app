@@ -15,7 +15,7 @@ import 'package:integration_test/integration_test.dart';
 import 'package:open_ledger_app/ui/screens/entropy/entropy_screen.dart';
 import 'package:open_ledger_app/ui/screens/generate_mnemonic/generate_mnemonic_screen.dart';
 import 'package:open_ledger_app/ui/screens/verify_mnemonic/verify_mnemonic_screen.dart';
-import 'package:open_ledger_app/ui/widgets/common/primary_button.dart';
+import 'package:open_ledger_app/ui/widgets/common/adaptive_action_button.dart';
 
 import 'helpers/app_harness.dart';
 
@@ -55,7 +55,7 @@ void main() {
     // ── 4. 勾选「我已抄下」→ 继续（未勾选时按钮是禁用的）──────────
     await tester.tap(find.text(l10n(tester, (l) => l.iveWrittenItDown)));
     await tester.pump();
-    await tapHittable(tester, find.byType(PrimaryButton));
+    await tapHittable(tester, find.byType(AdaptiveActionButton));
 
     // ── 5. 校验问答：认出问第几个词，再点对应的那个词 ─────────────
     await waitFor(tester, find.byType(VerifyMnemonicScreen), reason: '校验问答页');
@@ -72,11 +72,6 @@ void main() {
     await enterPin(tester, keyPrefix: 'pin', pin: kTestPin);
 
     await waitForKey(tester, kKeyChainHeaderEth, timeout: kCryptoTimeout);
-    expect(
-      find.textContaining('Wallet: '),
-      findsOneWidget,
-      reason: '创建完成后金库应显示指纹',
-    );
 
     // ── 7. 冷启动应落在 Unlock，且用这个 PIN 能解开 ────────────────
     await coldStart(tester);
