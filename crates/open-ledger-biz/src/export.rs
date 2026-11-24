@@ -5,6 +5,7 @@
 //! 决策见 ADR-011 §3；编码规则留在 Rust（与 crypto 同源），Dart 侧只做转发。
 
 use crate::errors::{ChainError, Result};
+use chain_app_api::{PrivateKeyExportFormat, PublicKeyFormat};
 use open_ledger_crypto::{base58, bech32, ed25519, secp256k1};
 
 /// 该链的**真公钥**字节。
@@ -12,24 +13,62 @@ use open_ledger_crypto::{base58, bech32, ed25519, secp256k1};
 /// 用于替代历史上误存私钥的 `ChainAccount.publicKey` 字段（ADR-011 §4）：
 /// 此前 ETH/BTC/Tron/Sui 存的是 `hex(privkey)`，随金库 JSON 明文落盘。
 pub fn public_key_for_chain(chain: &str, private_key: &[u8]) -> Result<Vec<u8>> {
-    match chain {
+    let format = match chain {
         // 非压缩 65B：ETH 地址与 Tron 地址都由它派生
-        "ethereum" | "tron" => Ok(secp256k1::public_key_bytes(private_key, false)?),
+        "ethereum" | "tron" => PublicKeyFormat::Secp256k1Uncompressed65,
         // 压缩 33B：P2WPKH 的标准形式
-        "bitcoin" => Ok(secp256k1::public_key_bytes(private_key, true)?),
-        // Ed25519 32B
-        "solana" | "sui" => Ok(ed25519::public_key_bytes(private_key)?),
-        other => Err(unknown_chain(other)),
+        "bitcoin" => PublicKeyFormat::Secp256k1Compressed33,
+        // Ed25519 32B（NEAR / TON 与 SOL / SUI 同格式）
+        "solana" | "sui" | "near" | "ton" => PublicKeyFormat::Ed25519_32,
+        other => return Err(unknown_chain(other)),
+    };
+    public_key_by_format(format, private_key)
+}
+
+/// 按描述符声明的真公钥格式派生公钥。
+pub fn public_key_by_format(format: PublicKeyFormat, private_key: &[u8]) -> Result<Vec<u8>> {
+    match format {
+        PublicKeyFormat::Secp256k1Uncompressed65 => {
+            Ok(secp256k1::public_key_bytes(private_key, false)?)
+        }
+        PublicKeyFormat::Secp256k1Compressed33 => {
+            Ok(secp256k1::public_key_bytes(private_key, true)?)
+        }
+        PublicKeyFormat::Ed25519_32 => Ok(ed25519::public_key_bytes(private_key)?),
     }
 }
 
 /// 该链**可导入**的私钥字符串（ADR-011 §3 编码表）。
 pub fn encode_private_key(chain: &str, private_key: &[u8]) -> Result<String> {
-    match chain {
-        "ethereum" => Ok(format!("0x{}", hex::encode(private_key))),
-        "tron" => Ok(hex::encode(private_key)),
-        "bitcoin" => Ok(wif_compressed_mainnet(private_key)?),
-        "solana" => {
+    let format = match chain {
+        "ethereum" => PrivateKeyExportFormat::Hex0xPrefix,
+        "tron" => PrivateKeyExportFormat::HexBare,
+        "bitcoin" => PrivateKeyExportFormat::BitcoinWifCompressedMainnet,
+        "solana" => PrivateKeyExportFormat::SolanaKeypairBase58,
+        "sui" => PrivateKeyExportFormat::SuiBech32,
+        // ADR-011 尚未定义 NEAR / TON 的目标钱包导入格式。
+        "near" | "ton" => {
+            return Err(ChainError::InvalidPrivateKey(
+                "private key export not supported for chain".into(),
+            ))
+        }
+        other => return Err(unknown_chain(other)),
+    };
+    encode_private_key_by_format(format, private_key)
+}
+
+/// 按描述符声明的私钥导出格式编码（宿主可信导出服务调用）。
+pub fn encode_private_key_by_format(
+    format: PrivateKeyExportFormat,
+    private_key: &[u8],
+) -> Result<String> {
+    match format {
+        PrivateKeyExportFormat::Hex0xPrefix => Ok(format!("0x{}", hex::encode(private_key))),
+        PrivateKeyExportFormat::HexBare => Ok(hex::encode(private_key)),
+        PrivateKeyExportFormat::BitcoinWifCompressedMainnet => {
+            wif_compressed_mainnet(private_key)
+        }
+        PrivateKeyExportFormat::SolanaKeypairBase58 => {
             // 标准 Solana keypair = base58(seed(32) ‖ pubkey(32))
             let pubkey = ed25519::public_key_bytes(private_key)?;
             let mut keypair = Vec::with_capacity(64);
@@ -37,14 +76,13 @@ pub fn encode_private_key(chain: &str, private_key: &[u8]) -> Result<String> {
             keypair.extend_from_slice(&pubkey);
             Ok(base58::encode(&keypair))
         }
-        "sui" => {
+        PrivateKeyExportFormat::SuiBech32 => {
             // 裸 bech32，HRP=suiprivkey，载荷 = 0x00(签名方案标志) ‖ key32
             let mut payload = Vec::with_capacity(33);
             payload.push(0x00);
             payload.extend_from_slice(private_key);
             Ok(bech32::encode_plain("suiprivkey", &payload))
         }
-        other => Err(unknown_chain(other)),
     }
 }
 
@@ -93,6 +131,9 @@ mod tests {
         assert_eq!(public_key_for_chain("bitcoin", &secp_key("m/84'/0'/0'/0/0")).unwrap().len(), 33);
         assert_eq!(public_key_for_chain("solana", &ed_key("m/44'/501'/0'/0'")).unwrap().len(), 32);
         assert_eq!(public_key_for_chain("sui", &ed_key("m/44'/784'/0'/0'/0'")).unwrap().len(), 32);
+        // NEAR / TON 走同一条 Ed25519 回退路径，不再报 `unknown chain`。
+        assert_eq!(public_key_for_chain("near", &ed_key("m/44'/397'/0'/0'/1'")).unwrap().len(), 32);
+        assert_eq!(public_key_for_chain("ton", &ed_key("m/44'/607'/0'/0'/0'/0'")).unwrap().len(), 32);
     }
 
     #[test]
@@ -144,6 +185,18 @@ mod tests {
     fn unknown_chain_rejected() {
         assert!(public_key_for_chain("dogecoin", &[0u8; 32]).is_err());
         assert!(encode_private_key("dogecoin", &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn near_and_ton_private_key_export_is_explicitly_unsupported() {
+        // ADR-011 尚未定义 NEAR / TON 的导入格式：必须是明确错误，而不是伪造格式。
+        for chain in ["near", "ton"] {
+            let error = encode_private_key(chain, &[0x11; 32]).unwrap_err();
+            assert!(
+                error.to_string().contains("private key export not supported"),
+                "{chain}: {error}"
+            );
+        }
     }
 
     // ── encode_private_key ──────────────────────────────────────────

@@ -174,6 +174,7 @@ fn setup() -> Fixture {
         "vault-a",
         Default::default(),
         Arc::new(CryptoKeys::new()),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(NoStorage),
     );
     runtime

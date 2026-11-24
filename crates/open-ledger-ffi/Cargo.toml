@@ -10,18 +10,18 @@ name = "open_ledger_crypto"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-open-ledger-crypto = { path = "../open-ledger-crypto" }
+open-ledger-crypto = { path = "../open-ledger-crypto", features = ["host-crypto"] }
 open-ledger-biz = { path = "../open-ledger-biz" }
 open-ledger-ur = { path = "../open-ledger-ur" }
 chain-app-api = { path = "../chain-app-api" }
 chain-app-runtime = { path = "../chain-app-runtime" }
-chain-app-ethereum = { path = "../chain-app-ethereum" }
-chain-app-bitcoin = { path = "../chain-app-bitcoin" }
-chain-app-solana = { path = "../chain-app-solana" }
-chain-app-tron = { path = "../chain-app-tron" }
-chain-app-sui = { path = "../chain-app-sui" }
-chain-app-near = { path = "../chain-app-near" }
-chain-app-ton = { path = "../chain-app-ton" }
+chain-app-ethereum = { path = "../chain-app-ethereum", optional = true }
+chain-app-bitcoin = { path = "../chain-app-bitcoin", optional = true }
+chain-app-solana = { path = "../chain-app-solana", optional = true }
+chain-app-tron = { path = "../chain-app-tron", optional = true }
+chain-app-sui = { path = "../chain-app-sui", optional = true }
+chain-app-near = { path = "../chain-app-near", optional = true }
+chain-app-ton = { path = "../chain-app-ton", optional = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
@@ -29,13 +29,13 @@ zeroize = { workspace = true }
 [features]
 default = ["all"]
 all = ["eth", "sol", "btc", "tron", "sui", "near", "ton"]
-eth = []
-sol = []
-btc = []
-tron = []
-sui = []
-near = []
-ton = []
+eth = ["dep:chain-app-ethereum"]
+sol = ["dep:chain-app-solana"]
+btc = ["dep:chain-app-bitcoin"]
+tron = ["dep:chain-app-tron"]
+sui = ["dep:chain-app-sui"]
+near = ["dep:chain-app-near"]
+ton = ["dep:chain-app-ton"]
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }

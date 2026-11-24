@@ -25,12 +25,11 @@
 
 use chain_app_api::{
     AccountProfile, AppDescriptor, AppError, ChainApp, Curve, DerivationRule, DerivationScheme,
-    EcdhRequest, Effect, Event, ExchangeId, FeeKind, Field, FieldValue, FinishStatus, KeyOutput,
-    NetworkId, OperationKind, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument,
-    ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel, RiskSource, ServiceResult,
-    SessionConfig, SignOperation, SignPlan, SignScheme, Wire, API_VERSION,
+    EcdhRequest, Effect, Event, ExchangeId, FeeKind, Field, FieldValue, FinishStatus, HostCrypto,
+    KeyOutput, NetworkId, OperationKind, ParseStatus, PublicKeyRequest, ReviewAction,
+    ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel, RiskSource,
+    ServiceResult, SessionConfig, SignOperation, SignPlan, SignScheme, Wire, API_VERSION,
 };
-use open_ledger_crypto::{base58, keccak256, sha256};
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -232,7 +231,12 @@ impl TronModule {
         }
     }
 
-    fn handle_apdu(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
+    fn handle_apdu(
+        &mut self,
+        exchange_id: ExchangeId,
+        bytes: &[u8],
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let apdu =
             Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
         if apdu.cla != CLA_TRON {
@@ -240,11 +244,11 @@ impl TronModule {
         }
         match apdu.ins {
             INS_GET_ADDRESS => self.handle_get_address(exchange_id, &apdu),
-            INS_SIGN => self.handle_sign(exchange_id, &apdu),
+            INS_SIGN => self.handle_sign(exchange_id, &apdu, crypto),
             INS_SIGN_HASH => self.handle_sign_hash(exchange_id, &apdu),
-            INS_SIGN_MESSAGE => self.handle_sign_message(exchange_id, &apdu),
+            INS_SIGN_MESSAGE => self.handle_sign_message(exchange_id, &apdu, crypto),
             INS_ECDH => self.handle_ecdh(exchange_id, &apdu),
-            INS_TIP712 => self.handle_tip712(exchange_id, &apdu),
+            INS_TIP712 => self.handle_tip712(exchange_id, &apdu, crypto),
             // 官方 app-tron 的配置字节：bit0 allowData | bit1 allowContract |
             // bit3 signByHash。truncateAddress (bit2) 为 0。
             INS_CONFIG => Ok(self.emit(
@@ -306,6 +310,7 @@ impl TronModule {
         &mut self,
         exchange_id: ExchangeId,
         apdu: &Apdu,
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
         if apdu.p2 != 0x00 {
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
@@ -328,7 +333,12 @@ impl TronModule {
                 ));
             }
             let collector = self.collector.take().expect("collector checked above");
-            return self.finish_transaction(collector.exchange_id, collector.path, collector.bytes);
+            return self.finish_transaction(
+                collector.exchange_id,
+                collector.path,
+                collector.bytes,
+                crypto,
+            );
         }
 
         if !matches!(apdu.p1, P1_FIRST | P1_SIGN | P1_MORE | P1_LAST) {
@@ -347,7 +357,7 @@ impl TronModule {
                 return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
             }
             if last {
-                return self.finish_transaction(exchange_id, path, rest.to_vec());
+                return self.finish_transaction(exchange_id, path, rest.to_vec(), crypto);
             }
             self.collector = Some(Collector {
                 exchange_id,
@@ -382,7 +392,7 @@ impl TronModule {
             ));
         }
         let collector = self.collector.take().expect("collector checked above");
-        self.finish_transaction(collector.exchange_id, collector.path, collector.bytes)
+        self.finish_transaction(collector.exchange_id, collector.path, collector.bytes, crypto)
     }
 
     fn finish_transaction(
@@ -390,14 +400,15 @@ impl TronModule {
         exchange_id: ExchangeId,
         path: Vec<u32>,
         bytes: Vec<u8>,
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
-        let Some(summary) = parse_transaction(&bytes) else {
+        let Some(summary) = parse_transaction(&bytes, crypto) else {
             // 结构性损坏（无合约 / 超过 8 个合约 / 已知类型字段损坏）拒绝，
             // 不产生审阅，也不触碰密钥。未知类型已在解析层降级为通用视图。
             self.stage = Stage::Idle;
             return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
         };
-        let digest = sha256::hash(&bytes);
+        let digest = crypto.sha256(&bytes);
         self.pending = Some(Pending {
             exchange_id,
             path: path.clone(),
@@ -459,6 +470,7 @@ impl TronModule {
         &mut self,
         exchange_id: ExchangeId,
         apdu: &Apdu,
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
         if apdu.p2 != 0x00 {
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
@@ -480,7 +492,7 @@ impl TronModule {
                 return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
             }
             if body.len() == declared {
-                return self.finish_message(exchange_id, path, body.to_vec());
+                return self.finish_message(exchange_id, path, body.to_vec(), crypto);
             }
             self.collector = Some(Collector {
                 exchange_id,
@@ -516,7 +528,7 @@ impl TronModule {
             ));
         }
         let collector = self.collector.take().expect("collector checked above");
-        self.finish_message(collector.exchange_id, collector.path, collector.bytes)
+        self.finish_message(collector.exchange_id, collector.path, collector.bytes, crypto)
     }
 
     fn finish_message(
@@ -524,8 +536,9 @@ impl TronModule {
         exchange_id: ExchangeId,
         path: Vec<u32>,
         message: Vec<u8>,
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
-        let digest = personal_digest(&message);
+        let digest = personal_digest(&message, crypto);
         self.pending = Some(Pending {
             exchange_id,
             path: path.clone(),
@@ -601,7 +614,12 @@ impl TronModule {
 
     // ── 0x0C SIGN_TIP_712_MESSAGE ────────────────────────────────────
 
-    fn handle_tip712(&mut self, exchange_id: ExchangeId, apdu: &Apdu) -> Result<Effect, AppError> {
+    fn handle_tip712(
+        &mut self,
+        exchange_id: ExchangeId,
+        apdu: &Apdu,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         if apdu.p1 != 0x00 || apdu.p2 != 0x00 {
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
         }
@@ -621,7 +639,7 @@ impl TronModule {
         preimage.extend_from_slice(&[0x19, 0x01]);
         preimage.extend_from_slice(&domain);
         preimage.extend_from_slice(&message);
-        let digest = keccak256::hash(&preimage);
+        let digest = crypto.keccak256(&preimage);
         self.pending = Some(Pending {
             exchange_id,
             path: path.clone(),
@@ -670,12 +688,16 @@ impl TronModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 本机账户派生：结果直接回给 UI，不涉及 APDU。
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
-                ServiceResult::PublicKey(key) => match address_from_uncompressed(&key.bytes) {
+                ServiceResult::PublicKey(key) => match address_from_uncompressed(&key.bytes, crypto) {
                     Some(address) => format!(
                         "{{\"address\":\"{address}\",\"public_key\":\"{}\"}}",
                         hex::encode(&key.bytes)
@@ -721,7 +743,7 @@ impl TronModule {
                 return Err(AppError::InvalidEvent("unexpected service result".into()))
             }
         };
-        let Some(address) = address_from_uncompressed(&key.bytes) else {
+        let Some(address) = address_from_uncompressed(&key.bytes, crypto) else {
             let exchange_id = self.pending.take().map(|p| p.exchange_id).unwrap_or(1);
             self.stage = Stage::Idle;
             return Ok(self.emit(exchange_id, status(sw::UNKNOWN)));
@@ -865,14 +887,18 @@ impl ChainApp for TronModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
-            } => self.handle_apdu(exchange_id, &payload),
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
+            } => self.handle_apdu(exchange_id, &payload, crypto),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
             Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
             Event::Delivered { .. } => {
                 if matches!(self.stage, Stage::Collecting) {
@@ -1328,7 +1354,7 @@ impl<'a> Pb<'a> {
 /// T-022 起未知合约类型不再整笔拒绝：只要能读出 `Contract.type` 与
 /// `Any.value`，就生成「通用视图 + 明确风险」。仍然拒绝的是结构性损坏
 /// （没有合约、超过上限、已知类型的必填字段损坏）。
-fn parse_transaction(raw: &[u8]) -> Option<Summary> {
+fn parse_transaction(raw: &[u8], crypto: &dyn HostCrypto) -> Option<Summary> {
     // Transaction: field 1 = raw (length-delimited)
     let mut pb = Pb::new(raw);
     let mut tx_raw: Option<&[u8]> = None;
@@ -1357,7 +1383,7 @@ fn parse_transaction(raw: &[u8]) -> Option<Summary> {
 
     let mut views = Vec::with_capacity(contracts.len());
     for contract in contracts {
-        views.push(parse_contract(contract)?);
+        views.push(parse_contract(contract, crypto)?);
     }
     let complete = views.iter().all(|view| view.complete);
     Some(Summary {
@@ -1367,7 +1393,7 @@ fn parse_transaction(raw: &[u8]) -> Option<Summary> {
     })
 }
 
-fn parse_contract(contract: &[u8]) -> Option<ContractView> {
+fn parse_contract(contract: &[u8], crypto: &dyn HostCrypto) -> Option<ContractView> {
     // Contract: field 1 = type, field 2 = parameter (Any), field 5 = permission_id
     let mut contract_type: Option<u64> = None;
     let mut parameter: Option<&[u8]> = None;
@@ -1401,7 +1427,7 @@ fn parse_contract(contract: &[u8]) -> Option<ContractView> {
         // TransferContract：精确解析，字段损坏仍然拒绝。
         1 => {
             check_type_url(type_url, "TransferContract")?;
-            let (to, amount) = parse_transfer(value)?;
+            let (to, amount) = parse_transfer(value, crypto)?;
             Some(ContractView {
                 type_id: 1,
                 type_name: "TransferContract".into(),
@@ -1421,7 +1447,7 @@ fn parse_contract(contract: &[u8]) -> Option<ContractView> {
         // TransferAssetContract（TRC-10）：asset_name(1) / owner(2) / to(3) / amount(4)。
         2 => {
             check_type_url(type_url, "TransferAssetContract")?;
-            let asset = parse_transfer_asset(value)?;
+            let asset = parse_transfer_asset(value, crypto)?;
             Some(ContractView {
                 type_id: 2,
                 type_name: "TransferAssetContract".into(),
@@ -1441,8 +1467,8 @@ fn parse_contract(contract: &[u8]) -> Option<ContractView> {
         // TriggerSmartContract：未知 selector 仍可展示合约/调用值，标 Partial。
         31 => {
             check_type_url(type_url, "TriggerSmartContract")?;
-            let trigger = parse_trigger(value)?;
-            let decoded = decode_trc20(&trigger.data);
+            let trigger = parse_trigger(value, crypto)?;
+            let decoded = decode_trc20(&trigger.data, crypto);
             Some(ContractView {
                 type_id: 31,
                 type_name: "TriggerSmartContract".into(),
@@ -1475,7 +1501,7 @@ fn parse_contract(contract: &[u8]) -> Option<ContractView> {
             selector: None,
             asset_name: None,
             permission,
-            generic: generic_fields(value),
+            generic: generic_fields(value, crypto),
             known: false,
             complete: false,
             critical: is_critical_contract(other),
@@ -1484,7 +1510,7 @@ fn parse_contract(contract: &[u8]) -> Option<ContractView> {
 }
 
 /// 通用字段提取：只做「能看懂就展示」的保守渲染，最多 8 行。
-fn generic_fields(data: &[u8]) -> Vec<String> {
+fn generic_fields(data: &[u8], crypto: &dyn HostCrypto) -> Vec<String> {
     let mut out = Vec::new();
     let mut pb = Pb::new(data);
     while out.len() < 8 {
@@ -1498,7 +1524,7 @@ fn generic_fields(data: &[u8]) -> Vec<String> {
             },
             2 => match pb.bytes() {
                 Some(bytes) if bytes.len() == 21 && bytes[0] == 0x41 => {
-                    format!("field {field}: {}", tron_address(bytes).unwrap_or_else(|| format!("0x{}", hex::encode(bytes))))
+                    format!("field {field}: {}", tron_address(bytes, crypto).unwrap_or_else(|| format!("0x{}", hex::encode(bytes))))
                 }
                 Some(bytes)
                     if !bytes.is_empty()
@@ -1599,7 +1625,7 @@ fn check_type_url(type_url: Option<&[u8]>, expected: &str) -> Option<()> {
 
 /// `TransferContract`：owner(1) / to(2) / amount(3)。owner 只用于校验长度，
 /// 展示的账户始终是设备实际签名的派生地址。
-fn parse_transfer(value: &[u8]) -> Option<(String, u64)> {
+fn parse_transfer(value: &[u8], crypto: &dyn HostCrypto) -> Option<(String, u64)> {
     let mut owner_seen = false;
     let mut to = None;
     let mut amount = None;
@@ -1607,10 +1633,10 @@ fn parse_transfer(value: &[u8]) -> Option<(String, u64)> {
     while let Some((field, wire)) = pb.tag() {
         match (field, wire) {
             (1, 2) => {
-                tron_address(pb.bytes()?)?;
+                tron_address(pb.bytes()?, crypto)?;
                 owner_seen = true;
             }
-            (2, 2) => to = Some(tron_address(pb.bytes()?)?),
+            (2, 2) => to = Some(tron_address(pb.bytes()?, crypto)?),
             (3, 0) => amount = Some(pb.varint()?),
             _ => pb.skip(wire)?,
         }
@@ -1628,7 +1654,7 @@ struct TransferAsset {
 }
 
 /// `TransferAssetContract`：asset_name(1) / owner(2) / to(3) / amount(4)。
-fn parse_transfer_asset(value: &[u8]) -> Option<TransferAsset> {
+fn parse_transfer_asset(value: &[u8], crypto: &dyn HostCrypto) -> Option<TransferAsset> {
     let mut name = None;
     let mut owner_seen = false;
     let mut to = None;
@@ -1640,10 +1666,10 @@ fn parse_transfer_asset(value: &[u8]) -> Option<TransferAsset> {
                 name = Some(String::from_utf8(pb.bytes()?.to_vec()).ok()?);
             }
             (2, 2) => {
-                tron_address(pb.bytes()?)?;
+                tron_address(pb.bytes()?, crypto)?;
                 owner_seen = true;
             }
-            (3, 2) => to = Some(tron_address(pb.bytes()?)?),
+            (3, 2) => to = Some(tron_address(pb.bytes()?, crypto)?),
             (4, 0) => amount = Some(pb.varint()?),
             _ => pb.skip(wire)?,
         }
@@ -1665,14 +1691,14 @@ struct Trigger {
 }
 
 /// `TriggerSmartContract`：owner(1) / contract(2) / call_value(3) / data(4)。
-fn parse_trigger(value: &[u8]) -> Option<Trigger> {
+fn parse_trigger(value: &[u8], crypto: &dyn HostCrypto) -> Option<Trigger> {
     let mut contract = None;
     let mut call_value = 0u64;
     let mut data = Vec::new();
     let mut pb = Pb::new(value);
     while let Some((field, wire)) = pb.tag() {
         match (field, wire) {
-            (2, 2) => contract = Some(tron_address(pb.bytes()?)?),
+            (2, 2) => contract = Some(tron_address(pb.bytes()?, crypto)?),
             (3, 0) => call_value = pb.varint()?,
             (4, 2) => data = pb.bytes()?.to_vec(),
             _ => pb.skip(wire)?,
@@ -1691,7 +1717,7 @@ struct Trc20Call {
 }
 
 /// 只解释 TRC-20 的三个常见方法；其余返回 `None`（摘要仍可展示）。
-fn decode_trc20(data: &[u8]) -> Option<Trc20Call> {
+fn decode_trc20(data: &[u8], crypto: &dyn HostCrypto) -> Option<Trc20Call> {
     if data.len() < 4 {
         return None;
     }
@@ -1702,7 +1728,7 @@ fn decode_trc20(data: &[u8]) -> Option<Trc20Call> {
                 return None;
             }
             Some(Trc20Call {
-                to: tron_address(&with_prefix(&data[16..36]))?,
+                to: tron_address(&with_prefix(&data[16..36]), crypto)?,
                 amount: bytes_to_decimal(&data[36..68]),
             })
         }
@@ -1712,7 +1738,7 @@ fn decode_trc20(data: &[u8]) -> Option<Trc20Call> {
                 return None;
             }
             Some(Trc20Call {
-                to: tron_address(&with_prefix(&data[16..36]))?,
+                to: tron_address(&with_prefix(&data[16..36]), crypto)?,
                 amount: bytes_to_decimal(&data[36..68]),
             })
         }
@@ -1722,7 +1748,7 @@ fn decode_trc20(data: &[u8]) -> Option<Trc20Call> {
                 return None;
             }
             Some(Trc20Call {
-                to: tron_address(&with_prefix(&data[48..68]))?,
+                to: tron_address(&with_prefix(&data[48..68]), crypto)?,
                 amount: bytes_to_decimal(&data[68..100]),
             })
         }
@@ -1762,20 +1788,20 @@ fn bytes_to_decimal(bytes: &[u8]) -> String {
 }
 
 /// `0x41 || 20B` → base58check；其他长度视为非法地址。
-fn tron_address(raw: &[u8]) -> Option<String> {
+fn tron_address(raw: &[u8], crypto: &dyn HostCrypto) -> Option<String> {
     if raw.len() != 21 || raw[0] != 0x41 {
         return None;
     }
-    Some(base58::encode_check(raw))
+    Some(crypto.base58check_encode(raw))
 }
 
 /// `keccak256("\x19TRON Signed Message:\n" + 十进制长度 + message)`。
-fn personal_digest(message: &[u8]) -> [u8; 32] {
+fn personal_digest(message: &[u8], crypto: &dyn HostCrypto) -> [u8; 32] {
     let mut payload = Vec::with_capacity(SIGN_MAGIC.len() + 10 + message.len());
     payload.extend_from_slice(SIGN_MAGIC);
     payload.extend_from_slice(message.len().to_string().as_bytes());
     payload.extend_from_slice(message);
-    keccak256::hash(&payload)
+    crypto.keccak256(&payload)
 }
 
 /// `[count][u32 BE]*[remainder]`。
@@ -1796,15 +1822,15 @@ fn is_tron_path(path: &[u32]) -> bool {
     path.len() >= 2 && path[0] == TRON_PREFIX[0] && path[1] == TRON_PREFIX[1]
 }
 
-fn address_from_uncompressed(public_key: &[u8]) -> Option<String> {
+fn address_from_uncompressed(public_key: &[u8], crypto: &dyn HostCrypto) -> Option<String> {
     if public_key.len() != 65 || public_key[0] != 0x04 {
         return None;
     }
-    let hash = keccak256::hash(&public_key[1..]);
+    let hash = crypto.keccak256(&public_key[1..]);
     let mut raw = Vec::with_capacity(21);
     raw.push(0x41);
     raw.extend_from_slice(&hash[12..]);
-    Some(base58::encode_check(&raw))
+    Some(crypto.base58check_encode(&raw))
 }
 
 /// 账户路径：Tron 的账户号在最后一段（`m/44'/195'/0'/0/{account}`）。
@@ -1821,6 +1847,13 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "tron".into(),
+            native_ticker: "TRX".into(),
+            icon_key: "tron".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Secp256k1Uncompressed65,
+            private_key_export: Some(chain_app_api::PrivateKeyExportFormat::HexBare),
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "Tron".into(),
             version: "0.5.0".into(),
@@ -1847,6 +1880,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "Tron".into(),
             account_type: "secp256k1".into(),
             default_path: "m/44'/195'/0'/0/0".into(),
+            account_segment_index: 5,
+            account_segment_hardened: false,
             derivation_scheme: DerivationScheme::Bip32Secp256k1,
             curve: Curve::Secp256k1,
         }],

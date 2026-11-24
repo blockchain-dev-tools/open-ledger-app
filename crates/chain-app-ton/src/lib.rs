@@ -16,12 +16,11 @@
 
 use chain_app_api::{
     AccountProfile, AppDescriptor, AppError, ChainApp, Curve, DerivationRule, DerivationScheme,
-    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput, NetworkId,
+    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto, KeyOutput, NetworkId,
     OperationKind, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewOutcome,
     ReviewRequest, ReviewSection, ServiceResult, SessionConfig, SignOperation, SignPlan,
     SignScheme, Wire, API_VERSION,
 };
-use open_ledger_crypto::sha256;
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -157,7 +156,12 @@ impl Bits {
 /// 这里恒为 0）；`d2 = ceil(bits/8) + floor(bits/8)`。把引用数写到高 4 位
 /// （`refs << 4`）会让任何带引用的 cell 哈希与原链不一致 —— order cell 的签名
 /// 因此会被钱包合约判为无效。
-fn cell_hash(bits: usize, data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
+fn cell_hash(
+    bits: usize,
+    data: &[u8],
+    refs: &[(u16, [u8; 32])],
+    crypto: &dyn HostCrypto,
+) -> [u8; 32] {
     let d1 = refs.len() as u8;
     let d2 = ((bits / 8) * 2 + usize::from(bits % 8 != 0)) as u8;
     let mut buf = Vec::with_capacity(2 + data.len() + refs.len() * 34);
@@ -170,7 +174,69 @@ fn cell_hash(bits: usize, data: &[u8], refs: &[(u16, [u8; 32])]) -> [u8; 32] {
     for (_, hash) in refs {
         buf.extend_from_slice(hash);
     }
-    sha256::hash(&buf)
+    crypto.sha256(&buf)
+}
+
+// ── v4r2 地址（state_init cell 哈希）──────────────────────────────────
+
+/// Wallet v4r2 的代码 cell 哈希（TON 官方文档，Wallets history）。
+const V4R2_CODE_HASH: [u8; 32] = [
+    0xfe, 0xb5, 0xff, 0x68, 0x20, 0xe2, 0xff, 0x0d, 0x94, 0x83, 0xe7, 0xe0, 0xd6, 0x2c, 0x81, 0x7d,
+    0x84, 0x67, 0x89, 0xfb, 0x4a, 0xe5, 0x80, 0xc8, 0x78, 0x86, 0x6d, 0x95, 0x9d, 0xab, 0xd5, 0xc0,
+];
+
+/// v4r2 代码 cell 的树深度（`@ton/core` 实测 7）。
+const V4R2_CODE_DEPTH: u16 = 7;
+
+/// v4r2 数据 cell（321 bit）：`seqno · subwallet · pubkey · 空插件字典`。
+fn data_hash(pubkey: &[u8; 32], crypto: &dyn HostCrypto) -> [u8; 32] {
+    let mut data = Vec::with_capacity(41);
+    data.extend_from_slice(&0u32.to_be_bytes()); // seqno
+    data.extend_from_slice(&SUBWALLET_ID.to_be_bytes());
+    data.extend_from_slice(pubkey);
+    data.push(0x40); // 空插件字典 + TON 补位（先补 1 再补 0）
+    cell_hash(321, &data, &[], crypto)
+}
+
+/// 由公钥算出 `state_init` 哈希，也就是地址主体。
+fn state_init_hash(pubkey: &[u8; 32], crypto: &dyn HostCrypto) -> [u8; 32] {
+    cell_hash(
+        5,
+        &[0x34],
+        &[
+            (V4R2_CODE_DEPTH, V4R2_CODE_HASH),
+            (0, data_hash(pubkey, crypto)),
+        ],
+        crypto,
+    )
+}
+
+/// base64url（无填充）——地址固定 36 字节，正好 48 个字符。
+fn base64url(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let chars = chunk.len() + 1;
+        for i in 0..chars {
+            let idx = ((n >> (18 - i * 6)) & 0x3F) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    out
+}
+
+/// 把 32 字节地址主体编码成用户可见的 bounceable 地址。
+fn encode_address(hash: &[u8; 32], crypto: &dyn HostCrypto) -> String {
+    let mut raw = Vec::with_capacity(36);
+    raw.push(0x11); // bounceable + workchain 0
+    raw.push(0x00); // workchain id
+    raw.extend_from_slice(hash);
+    let checksum = crypto.crc16_xmodem(&raw);
+    raw.extend_from_slice(&checksum.to_be_bytes());
+    base64url(&raw)
 }
 
 /// `TRANSACTION.md` 里的交易请求（仅普通转账）。
@@ -187,8 +253,8 @@ struct TxOrder {
 }
 
 impl TxOrder {
-    /// 构造 v4r2 的 `TransactionOrder` cell，返回 (签名哈希, 用于审阅的地址)。
-    fn order_hash(&self) -> [u8; 32] {
+    /// 构造 v4r2 的 `TransactionOrder` cell，返回签名哈希。
+    fn order_hash(&self, crypto: &dyn HostCrypto) -> [u8; 32] {
         let mut message = Bits::new();
         message.push_bit(false); // int_msg_info$0
         message.push_bit(true); // ihr_disabled
@@ -209,7 +275,7 @@ impl TxOrder {
         message.push_bit(false); // no state-init
         message.push_bit(false); // body inline
         let (bits, data) = message.finish();
-        let message_hash = cell_hash(bits, &data, &[]);
+        let message_hash = cell_hash(bits, &data, &[], crypto);
 
         let mut order = Bits::new();
         order.push_uint(u64::from(SUBWALLET_ID), 32);
@@ -219,7 +285,7 @@ impl TxOrder {
         order.push_uint(u64::from(self.send_mode), 8);
         let (bits, data) = order.finish();
         // 内部消息 cell 没有引用，深度为 0。
-        cell_hash(bits, &data, &[(0, message_hash)])
+        cell_hash(bits, &data, &[(0, message_hash)], crypto)
     }
 }
 
@@ -466,15 +532,21 @@ impl TonModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
                 ServiceResult::PublicKey(key) if key.bytes.len() == 32 => {
-                    let address = open_ledger_biz::ton::encode_address(
-                        &open_ledger_biz::ton::state_init_hash(
+                    let address = encode_address(
+                        &state_init_hash(
                             key.bytes.as_slice().try_into().expect("32 bytes"),
+                            crypto,
                         ),
+                        crypto,
                     );
                     format!(
                         "{{\"address\":\"{address}\",\"public_key\":\"{}\"}}",
@@ -511,9 +583,7 @@ impl TonModule {
             return Err(AppError::InvalidEvent("no pending request".into()));
         };
         let public_key: [u8; 32] = key.bytes.as_slice().try_into().expect("32 bytes");
-        let address = open_ledger_biz::ton::encode_address(
-            &open_ledger_biz::ton::state_init_hash(&public_key),
-        );
+        let address = encode_address(&state_init_hash(&public_key, crypto), crypto);
         pending.address = address.clone();
         pending.public_key = key.bytes.clone();
         let exchange_id = pending.exchange_id;
@@ -544,7 +614,7 @@ impl TonModule {
         };
 
         // TON 直接对 TransactionOrder cell 的表示哈希签名，没有域前缀。
-        let hash = order.order_hash();
+        let hash = order.order_hash(crypto);
 
         let operation = SignOperation {
             operation_id: 1,
@@ -559,13 +629,17 @@ impl TonModule {
         Ok(Effect::NeedReview {
             service_id: 4,
             request: Box::new(ReviewRequest {
-                document: transaction_document(&address, &order, &hash),
+                document: transaction_document(&address, &order, &hash, crypto),
                 action: ReviewAction::Sign(SignPlan::single(operation)),
             }),
         })
     }
 
-    fn handle_review(&mut self, outcome: ReviewOutcome) -> Result<Effect, AppError> {
+    fn handle_review(
+        &mut self,
+        outcome: ReviewOutcome,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let pending = self
             .pending
             .take()
@@ -579,7 +653,7 @@ impl TonModule {
                             let hash = pending
                                 .order
                                 .as_ref()
-                                .map(|order| order.order_hash())
+                                .map(|order| order.order_hash(crypto))
                                 .expect("order checked above");
                             let mut out = Vec::with_capacity(98);
                             out.push(64);
@@ -609,15 +683,19 @@ impl ChainApp for TonModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
             } => self.handle_apdu(exchange_id, &payload),
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
-            Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
+            Event::ReviewResult { outcome, .. } => self.handle_review(outcome, crypto),
             Event::Delivered { .. } => {
                 // 首包/续包确认后继续等下一帧交易数据。
                 if self.sign.is_some() {
@@ -691,9 +769,9 @@ fn key_request(path: Vec<u32>) -> PublicKeyRequest {
 }
 
 /// 交易里的目标地址：workchain 0 用 v4r2 的可读地址，其余显示原始形式。
-fn to_address(order: &TxOrder) -> String {
+fn to_address(order: &TxOrder, crypto: &dyn HostCrypto) -> String {
     if order.chain == 0x00 {
-        open_ledger_biz::ton::encode_address(&order.to_hash)
+        encode_address(&order.to_hash, crypto)
     } else {
         format!("{}:{}", order.chain, hex::encode(order.to_hash))
     }
@@ -723,14 +801,19 @@ fn address_document(address: &str) -> ReviewDocument {
     }
 }
 
-fn transaction_document(address: &str, order: &TxOrder, hash: &[u8; 32]) -> ReviewDocument {
+fn transaction_document(
+    address: &str,
+    order: &TxOrder,
+    hash: &[u8; 32],
+    crypto: &dyn HostCrypto,
+) -> ReviewDocument {
     let amount = order
         .value
         .iter()
         .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
     let summary = format!(
         "To: {}\nAmount: {amount} nanoton\nBounce: {}\nSend mode: {}\nSeqno: {}\nValid until: {}",
-        to_address(order),
+        to_address(order, crypto),
         order.bounce,
         order.send_mode,
         order.seqno,
@@ -770,6 +853,14 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "ton".into(),
+            native_ticker: "TON".into(),
+            icon_key: "ton".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Ed25519_32,
+            // ADR-011 尚未定义 TON 的目标钱包导入格式；先明确不支持导出。
+            private_key_export: None,
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "TON".into(),
             version: "1.0.0".into(),
@@ -791,6 +882,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "TON".into(),
             account_type: "ed25519".into(),
             default_path: "m/44'/607'/0'/0'/0'/0'".into(),
+            account_segment_index: 5,
+            account_segment_hardened: true,
             derivation_scheme: DerivationScheme::Slip10Ed25519,
             curve: Curve::Ed25519,
         }],
@@ -836,12 +929,14 @@ impl chain_app_api::ModuleFactory for TonFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_ledger_crypto::NativeHostCrypto;
 
     /// 普通转账的 order 哈希必须与官方库逐字节一致：它是钱包端独立重建 cell 后
     /// 比对并验签的对象。期望值由 `@ton/ton` / `@ton/core` 0.63.1
     /// （`Cell.hash()`，即原链的表示哈希）对同一 cell 布局算出。
     #[test]
     fn order_hash_pins_the_v4r2_cell_layout() {
+        let crypto = NativeHostCrypto;
         let order = TxOrder {
             seqno: 1,
             timeout: 0x6000_0000,
@@ -852,6 +947,21 @@ mod tests {
             bounce: false,
             send_mode: 3,
         };
-        assert_eq!(hex::encode(order.order_hash()), "a3e6e1914e11de11eaa7b6f68d7671e81850896342dfab02dfc03d27cd1c091d");
+        assert_eq!(hex::encode(order.order_hash(&crypto)), "a3e6e1914e11de11eaa7b6f68d7671e81850896342dfab02dfc03d27cd1c091d");
+    }
+
+    /// 与 `crates/open-ledger-biz/src/ton.rs` 共同钉住 `@ton/ton` v4r2 地址向量。
+    #[test]
+    fn address_matches_the_official_v4r2_library() {
+        let crypto = NativeHostCrypto;
+        let pubkey = [0x01u8; 32];
+        assert_eq!(
+            hex::encode(state_init_hash(&pubkey, &crypto)),
+            "f2ff337431e97b308b4671342bd24c442716bb760ffe386bfbfd74e84cc4ca4f"
+        );
+        assert_eq!(
+            encode_address(&state_init_hash(&pubkey, &crypto), &crypto),
+            "EQDy_zN0Mel7MItGcTQr0kxEJxa7dg_-OGv7_XToTMTKTw12"
+        );
     }
 }

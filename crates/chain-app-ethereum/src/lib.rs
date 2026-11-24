@@ -8,13 +8,12 @@
 
 use chain_app_api::{
     AppDescriptor, AppError, CancelReason, CapabilitySet, ChainApp, Curve, DerivationRule,
-    DerivationScheme, Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput,
-    NetworkId, OperationKind, OperationState, ParseStatus, PublicKeyRequest, ReviewAction,
-    ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel, RiskSource,
-    ServiceResult, SessionConfig,
-    SignOperation, SignPlan, SignScheme, Wire, API_VERSION,
+    DerivationScheme, Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto,
+    KeyOutput, NetworkId, OperationKind, OperationState, ParseStatus, PublicKeyRequest,
+    ReviewAction, ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel,
+    RiskSource, ServiceResult, SessionConfig, SignOperation, SignPlan, SignScheme, Wire,
+    API_VERSION,
 };
-use open_ledger_crypto::rlp::{bytes_to_decimal, rlp_addr, rlp_val_uint};
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -140,9 +139,9 @@ pub fn parse_path(data: &[u8]) -> Option<Vec<u32>> {
 }
 
 /// EIP-55 校验和地址（不含 `0x`）。官方 app 用同样的大小写编码。
-pub fn checksum_address(address: &[u8; 20]) -> String {
+pub fn checksum_address(address: &[u8; 20], crypto: &dyn HostCrypto) -> String {
     let lower = hex_lower(address);
-    let hash = open_ledger_crypto::keccak256::hash(lower.as_bytes());
+    let hash = crypto.keccak256(lower.as_bytes());
     lower
         .chars()
         .enumerate()
@@ -164,12 +163,69 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// ── RLP 字段读取（原 `open-ledger-crypto::rlp`，链 SDK 自持）───────────
+
+/// 将 RLP 整数字段转换为十进制字符串。
+fn rlp_val_uint(item: &rlp::Rlp) -> String {
+    match item.data() {
+        Ok(bytes) => bytes_to_decimal(bytes),
+        Err(_) => "0".to_string(),
+    }
+}
+
+/// 将 RLP 地址字段转换为 0x-前缀 hex 字符串。
+fn rlp_addr(item: &rlp::Rlp) -> String {
+    let bytes = match item.data() {
+        Ok(b) => b,
+        Err(_) => return "0x0000000000000000000000000000000000000000".into(),
+    };
+    if bytes.is_empty() {
+        return "0x0000000000000000000000000000000000000000".into();
+    }
+    format!("0x{}", hex_lower(bytes))
+}
+
+/// 大端 bytes → 十进制字符串。
+fn bytes_to_decimal(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "0".to_string();
+    }
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    if start == bytes.len() {
+        return "0".to_string();
+    }
+    let mut current: Vec<u8> = bytes[start..].to_vec();
+    let mut decimal = String::new();
+    while !current.is_empty() && !current.iter().all(|&b| b == 0) {
+        let mut remainder: u16 = 0;
+        let mut next = Vec::new();
+        for &b in &current {
+            let value = (remainder << 8) | b as u16;
+            let q = value / 10;
+            remainder = value % 10;
+            if !next.is_empty() || q != 0 {
+                next.push(q as u8);
+            }
+        }
+        decimal.push(char::from(b'0' + remainder as u8));
+        current = next;
+    }
+    if decimal.is_empty() {
+        "0".to_string()
+    } else {
+        decimal.chars().rev().collect()
+    }
+}
+
 /// 由未压缩公钥（0x04 || X || Y）计算地址。
-pub fn address_from_uncompressed(public_key: &[u8]) -> Option<[u8; 20]> {
+pub fn address_from_uncompressed(
+    public_key: &[u8],
+    crypto: &dyn HostCrypto,
+) -> Option<[u8; 20]> {
     if public_key.len() != 65 || public_key[0] != 0x04 {
         return None;
     }
-    let hash = open_ledger_crypto::keccak256::hash(&public_key[1..]);
+    let hash = crypto.keccak256(&public_key[1..]);
     let mut address = [0u8; 20];
     address.copy_from_slice(&hash[12..]);
     Some(address)
@@ -373,20 +429,26 @@ impl EthereumModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 本机账户派生：结果直接回给 UI，不涉及 APDU。
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
-                ServiceResult::PublicKey(key) => match address_from_uncompressed(&key.bytes) {
-                    Some(address) => format!(
-                        "{{\"address\":\"0x{}\",\"public_key\":\"{}\"}}",
-                        checksum_address(&address),
-                        hex_lower(&key.bytes)
-                    )
-                    .into_bytes(),
-                    None => Vec::new(),
-                },
+                ServiceResult::PublicKey(key) => {
+                    match address_from_uncompressed(&key.bytes, crypto) {
+                        Some(address) => format!(
+                            "{{\"address\":\"0x{}\",\"public_key\":\"{}\"}}",
+                            checksum_address(&address, crypto),
+                            hex_lower(&key.bytes)
+                        )
+                        .into_bytes(),
+                        None => Vec::new(),
+                    }
+                }
                 _ => Vec::new(),
             };
             return Ok(Effect::LocalReply {
@@ -405,7 +467,7 @@ impl EthereumModule {
                 return Err(AppError::InvalidEvent("unexpected storage result".into()))
             }
         };
-        let address = match address_from_uncompressed(&key.bytes) {
+        let address = match address_from_uncompressed(&key.bytes, crypto) {
             Some(address) => address,
             None => {
                 let exchange_id = self.pending.take().map(|p| p.exchange_id).unwrap_or(1);
@@ -413,7 +475,7 @@ impl EthereumModule {
                 return Ok(self.emit(exchange_id, status(sw::UNKNOWN)));
             }
         };
-        let address_text = checksum_address(&address);
+        let address_text = checksum_address(&address, crypto);
 
         let (exchange_id, path, confirm, with_chain_code, sign) = {
             let pending = self
@@ -435,9 +497,11 @@ impl EthereumModule {
         // 签名类请求：地址只用于展示，随后进入审阅。
         if let Some(sign) = sign {
             let request = match sign {
-                SignKind::Personal { message } => personal_review(&address_text, &path, &message),
+                SignKind::Personal { message } => {
+                    personal_review(&address_text, &path, &message, crypto)
+                }
                 SignKind::Transaction { bytes, typed } => {
-                    match transaction_review(&address_text, &path, &bytes, typed) {
+                    match transaction_review(&address_text, &path, &bytes, typed, crypto) {
                         Some(request) => request,
                         None => {
                             self.pending = None;
@@ -449,7 +513,7 @@ impl EthereumModule {
                 SignKind::Eip712 {
                     domain_hash,
                     struct_hash,
-                } => eip712_review(&address_text, &path, &domain_hash, &struct_hash),
+                } => eip712_review(&address_text, &path, &domain_hash, &struct_hash, crypto),
             };
             self.stage = Stage::AwaitReview;
             return Ok(Effect::NeedReview {
@@ -921,8 +985,8 @@ enum SafeDeployParse {
     Valid(SafeDeployment),
 }
 
-fn checksum_hex(address: &[u8; 20]) -> String {
-    format!("0x{}", checksum_address(address))
+fn checksum_hex(address: &[u8; 20], crypto: &dyn HostCrypto) -> String {
+    format!("0x{}", checksum_address(address, crypto))
 }
 
 fn is_zero_address(address: &[u8; 20]) -> bool {
@@ -1023,12 +1087,17 @@ fn text_field(label_key: String, value: String) -> Field {
     }
 }
 
-fn address_field(label_key: String, role: &str, word: &[u8]) -> Option<Field> {
+fn address_field(
+    label_key: String,
+    role: &str,
+    word: &[u8],
+    crypto: &dyn HostCrypto,
+) -> Option<Field> {
     let addr = abi_address(word)?;
     Some(Field {
         label_key,
         value: FieldValue::Address {
-            value: checksum_hex(&addr),
+            value: checksum_hex(&addr, crypto),
             network: "Ethereum".into(),
             role: role.into(),
         },
@@ -1060,7 +1129,12 @@ fn unknown_selector_risk() -> Risk {
 /// ERC-20 转账/授权族。`prefix` 为空是外层调用；Safe execTransaction 的
 /// 内层调用用 "inner_"，避免与外层字段同名。金额是原始 uint256 十进制
 /// ——设备没有 token 元数据，不猜 decimals。
-fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<ContractCall> {
+fn decode_token_call(
+    method: &'static str,
+    args: &[u8],
+    prefix: &str,
+    crypto: &dyn HostCrypto,
+) -> Option<ContractCall> {
     let mut fields = vec![method_field(prefix, method)];
     let mut risks = Vec::new();
     match method {
@@ -1069,6 +1143,7 @@ fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<
                 call_field_key(prefix, "token_recipient"),
                 "recipient",
                 abi_word(args, 0)?,
+                crypto,
             )?);
             let amount = abi_word(args, 1)?;
             if is_max_uint256(amount) {
@@ -1084,11 +1159,13 @@ fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<
                 call_field_key(prefix, "owner_from"),
                 "sender",
                 abi_word(args, 0)?,
+                crypto,
             )?);
             fields.push(address_field(
                 call_field_key(prefix, "token_recipient"),
                 "recipient",
                 abi_word(args, 1)?,
+                crypto,
             )?);
             fields.push(text_field(
                 call_field_key(prefix, "token_amount"),
@@ -1100,6 +1177,7 @@ fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<
                 call_field_key(prefix, "spender"),
                 "spender",
                 abi_word(args, 0)?,
+                crypto,
             )?);
             let amount = abi_word(args, 1)?;
             if method != "decreaseAllowance" && is_max_uint256(amount) {
@@ -1117,18 +1195,20 @@ fn decode_token_call(method: &'static str, args: &[u8], prefix: &str) -> Option<
 
 /// EIP-2612 `permit(owner, spender, value, deadline, v, r, s)`：只展示
 /// owner / spender / value / deadline，签名参数不上屏。
-fn decode_permit(args: &[u8]) -> Option<ContractCall> {
+fn decode_permit(args: &[u8], crypto: &dyn HostCrypto) -> Option<ContractCall> {
     let mut fields = vec![method_field("", "permit")];
     let mut risks = Vec::new();
     fields.push(address_field(
         call_field_key("", "owner_from"),
         "owner",
         abi_word(args, 0)?,
+        crypto,
     )?);
     fields.push(address_field(
         call_field_key("", "spender"),
         "spender",
         abi_word(args, 1)?,
+        crypto,
     )?);
     let value = abi_word(args, 2)?;
     if is_max_uint256(value) {
@@ -1168,13 +1248,14 @@ fn decode_wrap_call(selector: [u8; 4], args: &[u8]) -> Option<ContractCall> {
 /// Safe `execTransaction(to, value, data, operation, …)`：外层只解释
 /// to / value / operation；内层 data 命中 ERC-20 族时补 inner_* 字段。
 /// delegatecall 直接给 Critical——目标合约能以本钱包身份行动。
-fn decode_exec_transaction(args: &[u8]) -> Option<ContractCall> {
+fn decode_exec_transaction(args: &[u8], crypto: &dyn HostCrypto) -> Option<ContractCall> {
     let mut fields = vec![method_field("", "execTransaction")];
     let mut risks = Vec::new();
     fields.push(address_field(
         call_field_key("", "safe_to"),
         "target",
         abi_word(args, 0)?,
+        crypto,
     )?);
     fields.push(text_field(
         call_field_key("", "safe_value"),
@@ -1199,43 +1280,47 @@ fn decode_exec_transaction(args: &[u8]) -> Option<ContractCall> {
     }
     let data_offset = abi_usize(abi_word(args, 2)?)?;
     let inner = abi_bytes_at(args, data_offset)?;
-    if let Some(inner_call) = decode_erc20_family(&inner, "inner_") {
+    if let Some(inner_call) = decode_erc20_family(&inner, "inner_", crypto) {
         fields.extend(inner_call.fields);
     }
     Some(ContractCall { fields, risks })
 }
 
-fn decode_erc20_family(data: &[u8], prefix: &str) -> Option<ContractCall> {
+fn decode_erc20_family(data: &[u8], prefix: &str, crypto: &dyn HostCrypto) -> Option<ContractCall> {
     if data.len() < 4 {
         return None;
     }
     let selector = [data[0], data[1], data[2], data[3]];
     let args = &data[4..];
     match selector {
-        SELECTOR_ERC20_TRANSFER => decode_token_call("transfer", args, prefix),
-        SELECTOR_ERC20_TRANSFER_FROM => decode_token_call("transferFrom", args, prefix),
-        SELECTOR_ERC20_APPROVE => decode_token_call("approve", args, prefix),
-        SELECTOR_ERC20_INCREASE_ALLOWANCE => decode_token_call("increaseAllowance", args, prefix),
-        SELECTOR_ERC20_DECREASE_ALLOWANCE => decode_token_call("decreaseAllowance", args, prefix),
+        SELECTOR_ERC20_TRANSFER => decode_token_call("transfer", args, prefix, crypto),
+        SELECTOR_ERC20_TRANSFER_FROM => decode_token_call("transferFrom", args, prefix, crypto),
+        SELECTOR_ERC20_APPROVE => decode_token_call("approve", args, prefix, crypto),
+        SELECTOR_ERC20_INCREASE_ALLOWANCE => {
+            decode_token_call("increaseAllowance", args, prefix, crypto)
+        }
+        SELECTOR_ERC20_DECREASE_ALLOWANCE => {
+            decode_token_call("decreaseAllowance", args, prefix, crypto)
+        }
         _ => None,
     }
 }
 
 /// 顶层入口：识别已知合约调用；未命中的返回 None，调用方保留原始
 /// data 视图并把 parse_status 降为 Partial。
-fn decode_contract_call(data: &[u8]) -> Option<ContractCall> {
+fn decode_contract_call(data: &[u8], crypto: &dyn HostCrypto) -> Option<ContractCall> {
     if data.len() < 4 {
         return None;
     }
     let selector = [data[0], data[1], data[2], data[3]];
     let args = &data[4..];
-    if let Some(call) = decode_erc20_family(data, "") {
+    if let Some(call) = decode_erc20_family(data, "", crypto) {
         return Some(call);
     }
     match selector {
-        SELECTOR_EIP2612_PERMIT => decode_permit(args),
+        SELECTOR_EIP2612_PERMIT => decode_permit(args, crypto),
         SELECTOR_WETH_DEPOSIT | SELECTOR_WETH_WITHDRAW => decode_wrap_call(selector, args),
-        SELECTOR_SAFE_EXEC_TRANSACTION => decode_exec_transaction(args),
+        SELECTOR_SAFE_EXEC_TRANSACTION => decode_exec_transaction(args, crypto),
         _ => None,
     }
 }
@@ -1253,7 +1338,7 @@ fn safe_chain_profile(chain_id: u64) -> Option<(&'static str, &'static str, &'st
 /// 只识别「canonical v1.5.0 factory + createProxyWithNonce」。
 /// 目标地址是 factory 但结构不合法时返回 Invalid，调用方必须拒绝签名，
 /// 不能退回成原始 data 的盲签视图。
-fn parse_safe_deployment(parsed: &ParsedTx) -> SafeDeployParse {
+fn parse_safe_deployment(parsed: &ParsedTx, crypto: &dyn HostCrypto) -> SafeDeployParse {
     let target = parsed
         .to
         .strip_prefix("0x")
@@ -1369,17 +1454,17 @@ fn parse_safe_deployment(parsed: &ParsedTx) -> SafeDeployParse {
     let Some(init_code_hash) = parse_hex_fixed(init_code_hash_hex, 32) else {
         return SafeDeployParse::Invalid;
     };
-    let initializer_hash = open_ledger_crypto::keccak256::hash(&initializer);
+    let initializer_hash = crypto.keccak256(&initializer);
     let mut salt_input = Vec::with_capacity(64);
     salt_input.extend_from_slice(&initializer_hash);
     salt_input.extend_from_slice(&salt_nonce);
-    let salt = open_ledger_crypto::keccak256::hash(&salt_input);
+    let salt = crypto.keccak256(&salt_input);
     let mut create2_input = Vec::with_capacity(85);
     create2_input.push(0xff);
     create2_input.extend_from_slice(&factory);
     create2_input.extend_from_slice(&salt);
     create2_input.extend_from_slice(&init_code_hash);
-    let predicted_hash = open_ledger_crypto::keccak256::hash(&create2_input);
+    let predicted_hash = crypto.keccak256(&create2_input);
     let mut predicted_address = [0u8; 20];
     predicted_address.copy_from_slice(&predicted_hash[12..]);
 
@@ -1402,6 +1487,7 @@ fn safe_deploy_review(
     parsed: &ParsedTx,
     deployment: SafeDeployment,
     digest: &[u8],
+    crypto: &dyn HostCrypto,
 ) -> ReviewRequest {
     let network = deployment.network.to_string();
     let mut fields = vec![
@@ -1414,7 +1500,7 @@ fn safe_deploy_review(
         Field {
             label_key: "review.field.safe_address".into(),
             value: FieldValue::Address {
-                value: checksum_hex(&deployment.predicted_address),
+                value: checksum_hex(&deployment.predicted_address, crypto),
                 network: network.clone(),
                 role: "safe".into(),
             },
@@ -1422,7 +1508,7 @@ fn safe_deploy_review(
         Field {
             label_key: "review.field.safe_factory".into(),
             value: FieldValue::Address {
-                value: checksum_hex(&deployment.factory),
+                value: checksum_hex(&deployment.factory, crypto),
                 network: network.clone(),
                 role: "factory".into(),
             },
@@ -1430,7 +1516,7 @@ fn safe_deploy_review(
         Field {
             label_key: "review.field.safe_singleton".into(),
             value: FieldValue::Address {
-                value: checksum_hex(&deployment.singleton),
+                value: checksum_hex(&deployment.singleton, crypto),
                 network: network.clone(),
                 role: "singleton".into(),
             },
@@ -1446,7 +1532,7 @@ fn safe_deploy_review(
         fields.push(Field {
             label_key: "review.field.safe_owner".into(),
             value: FieldValue::Address {
-                value: checksum_hex(owner),
+                value: checksum_hex(owner, crypto),
                 network: network.clone(),
                 role: "owner".into(),
             },
@@ -1460,7 +1546,7 @@ fn safe_deploy_review(
             }
         } else {
             FieldValue::Address {
-                value: checksum_hex(&deployment.fallback_handler),
+                value: checksum_hex(&deployment.fallback_handler, crypto),
                 network: network.clone(),
                 role: "fallback_handler".into(),
             }
@@ -1538,14 +1624,15 @@ fn transaction_review(
     path: &[u32],
     bytes: &[u8],
     typed: bool,
+    crypto: &dyn HostCrypto,
 ) -> Option<ReviewRequest> {
     let parsed = parse_tx(bytes, typed)?;
-    let digest = open_ledger_crypto::keccak256::hash(bytes);
+    let digest = crypto.keccak256(bytes);
 
-    match parse_safe_deployment(&parsed) {
+    match parse_safe_deployment(&parsed, crypto) {
         SafeDeployParse::Valid(deployment) => {
             return Some(safe_deploy_review(
-                address, path, &parsed, deployment, &digest,
+                address, path, &parsed, deployment, &digest, crypto,
             ))
         }
         SafeDeployParse::Invalid => return None,
@@ -1562,7 +1649,7 @@ fn transaction_review(
     }];
     let mut risks = Vec::new();
     let mut parse_status = ParseStatus::Complete;
-    match decode_contract_call(&parsed.data) {
+    match decode_contract_call(&parsed.data, crypto) {
         Some(call) => {
             fields.extend(call.fields);
             risks.extend(call.risks);
@@ -1647,13 +1734,14 @@ fn eip712_review(
     path: &[u32],
     domain_hash: &[u8; 32],
     struct_hash: &[u8; 32],
+    crypto: &dyn HostCrypto,
 ) -> ReviewRequest {
     let mut payload = Vec::with_capacity(66);
     payload.push(0x19);
     payload.push(0x01);
     payload.extend_from_slice(domain_hash);
     payload.extend_from_slice(struct_hash);
-    let digest = open_ledger_crypto::keccak256::hash(&payload);
+    let digest = crypto.keccak256(&payload);
 
     ReviewRequest {
         document: ReviewDocument {
@@ -1713,16 +1801,21 @@ fn split_path(data: &[u8]) -> Option<(Vec<u32>, &[u8])> {
 }
 
 /// EIP-191 personal message 摘要。
-fn personal_digest(message: &[u8]) -> [u8; 32] {
+fn personal_digest(message: &[u8], crypto: &dyn HostCrypto) -> [u8; 32] {
     let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
     let mut payload = Vec::with_capacity(prefix.len() + message.len());
     payload.extend_from_slice(prefix.as_bytes());
     payload.extend_from_slice(message);
-    open_ledger_crypto::keccak256::hash(&payload)
+    crypto.keccak256(&payload)
 }
 
-fn personal_review(address: &str, path: &[u32], message: &[u8]) -> ReviewRequest {
-    let digest = personal_digest(message);
+fn personal_review(
+    address: &str,
+    path: &[u32],
+    message: &[u8],
+    crypto: &dyn HostCrypto,
+) -> ReviewRequest {
+    let digest = personal_digest(message, crypto);
     ReviewRequest {
         document: ReviewDocument {
             operation: OperationKind::Message,
@@ -1771,7 +1864,11 @@ impl ChainApp for EthereumModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
@@ -1783,7 +1880,7 @@ impl ChainApp for EthereumModule {
                 }
                 _ => Err(AppError::InvalidEvent("busy".into())),
             },
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
             Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
             Event::Delivered { .. } => {
                 // 多块收集还在进行：本轮的 9000 已送出，但不能结束会话，
@@ -1834,6 +1931,13 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "ethereum".into(),
+            native_ticker: "ETH".into(),
+            icon_key: "eth".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Secp256k1Uncompressed65,
+            private_key_export: Some(chain_app_api::PrivateKeyExportFormat::Hex0xPrefix),
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "Ethereum".into(),
             version: "1.10.3".into(),
@@ -1854,6 +1958,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "Ethereum".into(),
             account_type: "default".into(),
             default_path: "m/44'/60'/0'/0/0".into(),
+            account_segment_index: 5,
+            account_segment_hardened: false,
             derivation_scheme: DerivationScheme::Bip32Secp256k1,
             curve: Curve::Secp256k1,
         }],

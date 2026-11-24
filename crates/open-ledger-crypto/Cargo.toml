@@ -7,6 +7,7 @@ edition.workspace = true
 crate-type = ["rlib"]
 
 [dependencies]
+chain-app-api = { path = "../chain-app-api", optional = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
@@ -25,3 +26,8 @@ bip39 = { workspace = true }
 bip32 = { workspace = true }
 rlp = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+# 为链 App Runtime 提供 `HostCrypto` 的原生实现。
+# 默认关闭，保持本 crate「纯密码学算法和编码格式，不知道链的存在」的模块边界。
+host-crypto = ["dep:chain-app-api"]

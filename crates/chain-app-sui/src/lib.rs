@@ -22,12 +22,11 @@ pub mod block;
 
 use chain_app_api::{
     AccountProfile, AppDescriptor, AppError, ChainApp, Curve, DerivationRule, DerivationScheme,
-    Effect, Event, ExchangeId, FeeKind, Field, FieldValue, FinishStatus, KeyOutput, NetworkId,
-    OperationKind, OperationState, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument,
-    ReviewOutcome, ReviewRequest, ReviewSection, ServiceResult, SessionConfig, SignOperation,
-    SignPlan, SignScheme, Wire, API_VERSION,
+    Effect, Event, ExchangeId, FeeKind, Field, FieldValue, FinishStatus, HostCrypto, KeyOutput,
+    NetworkId, OperationKind, OperationState, ParseStatus, PublicKeyRequest, ReviewAction,
+    ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, ServiceResult, SessionConfig,
+    SignOperation, SignPlan, SignScheme, Wire, API_VERSION,
 };
-use open_ledger_crypto::blake2b;
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -199,7 +198,12 @@ impl SuiModule {
         self.stage = Stage::Idle;
     }
 
-    fn handle_apdu(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
+    fn handle_apdu(
+        &mut self,
+        exchange_id: ExchangeId,
+        bytes: &[u8],
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let apdu =
             Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
         if apdu.cla != CLA_SUI {
@@ -210,7 +214,7 @@ impl SuiModule {
             return Ok(self.reply_status(exchange_id, sw::BAD_INS));
         }
         if self.stage == Stage::Collecting {
-            return self.handle_chunk(exchange_id, apdu.ins, &apdu.data);
+            return self.handle_chunk(exchange_id, apdu.ins, &apdu.data, crypto);
         }
         if self.stage != Stage::Idle {
             // 审批/派生期间不接受新命令；保持原状态，等 ServiceResult/ReviewResult。
@@ -276,6 +280,7 @@ impl SuiModule {
         exchange_id: ExchangeId,
         ins: u8,
         data: &[u8],
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
         if ins != self.request_ins {
             self.abort();
@@ -289,7 +294,7 @@ impl SuiModule {
             self.abort();
             return Ok(self.reply_status(exchange_id, sw::BAD_INS));
         };
-        match request.receive(data) {
+        match request.receive(data, crypto) {
             Ok(block::Progress::NeedChunk(hash)) => Ok(self.reply_chunk(exchange_id, &hash)),
             Ok(block::Progress::Complete) => {
                 let Some(request) = self.request.take() else {
@@ -381,14 +386,18 @@ impl SuiModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 本机账户派生：结果直接回给 UI，不涉及 APDU。
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
                 ServiceResult::PublicKey(key) if key.bytes.len() == 32 => format!(
                     "{{\"address\":\"{}\",\"public_key\":\"{}\"}}",
-                    sui_address(&key.bytes),
+                    sui_address(&key.bytes, crypto),
                     hex::encode(&key.bytes)
                 )
                 .into_bytes(),
@@ -417,8 +426,8 @@ impl SuiModule {
             return Ok(self.reply_status(exchange_id, sw::UNKNOWN));
         }
 
-        let address = sui_address(&key.bytes);
-        let address_bytes = sui_address_bytes(&key.bytes);
+        let address = sui_address(&key.bytes, crypto);
+        let address_bytes = sui_address_bytes(&key.bytes, crypto);
         let (exchange_id, ins, path, transfer, tx) = {
             let pending = self
                 .pending
@@ -476,7 +485,11 @@ impl SuiModule {
         })
     }
 
-    fn handle_review(&mut self, outcome: ReviewOutcome) -> Result<Effect, AppError> {
+    fn handle_review(
+        &mut self,
+        outcome: ReviewOutcome,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let pending = self
             .pending
             .take()
@@ -490,7 +503,7 @@ impl SuiModule {
                     }
                     return Ok(self.reply_status(pending.exchange_id, sw::UNKNOWN));
                 }
-                let address_bytes = sui_address_bytes(&pending.public_key);
+                let address_bytes = sui_address_bytes(&pending.public_key, crypto);
                 Ok(self.reply_final(
                     pending.exchange_id,
                     &sui_key_reply(&pending.public_key, &address_bytes),
@@ -513,15 +526,19 @@ impl ChainApp for SuiModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
-            } => self.handle_apdu(exchange_id, &payload),
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
-            Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
+            } => self.handle_apdu(exchange_id, &payload, crypto),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
+            Event::ReviewResult { outcome, .. } => self.handle_review(outcome, crypto),
             // 收集阶段必须挂起会话，否则主机的下一帧 `GET_CHUNK_RESPONSE` 进不来。
             Event::Delivered { .. } => {
                 if self.stage == Stage::Collecting {
@@ -568,15 +585,15 @@ fn account_path(index: u32) -> Vec<u32> {
 }
 
 /// Sui 地址：`0x` + `blake2b(0x00 || pubkey)`。
-fn sui_address_bytes(public_key: &[u8]) -> [u8; 32] {
+fn sui_address_bytes(public_key: &[u8], crypto: &dyn HostCrypto) -> [u8; 32] {
     let mut input = Vec::with_capacity(1 + public_key.len());
     input.push(0x00);
     input.extend_from_slice(public_key);
-    blake2b::hash(&input)
+    crypto.blake2b_256(&input)
 }
 
-fn sui_address(public_key: &[u8]) -> String {
-    format!("0x{}", hex::encode(sui_address_bytes(public_key)))
+fn sui_address(public_key: &[u8], crypto: &dyn HostCrypto) -> String {
+    format!("0x{}", hex::encode(sui_address_bytes(public_key, crypto)))
 }
 
 /// `[32][pubkey][32][address]`，与官方 `get_address_apdu` 一致。
@@ -741,6 +758,13 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "sui".into(),
+            native_ticker: "SUI".into(),
+            icon_key: "sui".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Ed25519_32,
+            private_key_export: Some(chain_app_api::PrivateKeyExportFormat::SuiBech32),
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "Sui".into(),
             version: "1.5.11".into(),
@@ -766,6 +790,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "Sui".into(),
             account_type: "ed25519".into(),
             default_path: "m/44'/784'/0'/0'/0'".into(),
+            account_segment_index: 3,
+            account_segment_hardened: true,
             derivation_scheme: DerivationScheme::Slip10Ed25519,
             curve: Curve::Ed25519,
         }],

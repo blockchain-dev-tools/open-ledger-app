@@ -17,7 +17,10 @@ use crate::event::{CancelReason, Effect, Event};
 use crate::manifest::AppDescriptor;
 
 /// 当前线格式版本。任何破坏兼容的改动都必须递增它。
-pub const WIRE_VERSION: u16 = 1;
+///
+/// M3（D-022）：`AppDescriptor` 新增 `chain`，`AccountProfile` 新增
+/// `account_segment_index` / `account_segment_hardened`，编码布局变化，`1 → 2`。
+pub const WIRE_VERSION: u16 = 2;
 
 /// 编码/解码失败。宿主据此拒绝该模块，而不是猜测字段含义。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,8 +104,8 @@ impl ChainApp for EncodedApp {
         self.inner.open(round_trip(&config))
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
-        round_trip(&self.inner.step(round_trip(&event)))
+    fn step(&mut self, event: Event, crypto: &dyn crate::crypto::HostCrypto) -> Result<Effect, AppError> {
+        round_trip(&self.inner.step(round_trip(&event), crypto))
     }
 
     fn close(&mut self, reason: CancelReason) {
@@ -117,7 +120,9 @@ mod tests {
         DeliveryAck, FinishStatus, LocalCommand, OperationState, ReviewOutcome, ServiceResult,
         StorageOp,
     };
-    use crate::manifest::Wire;
+    use crate::manifest::{
+        AccountProfile, ChainMetadata, PrivateKeyExportFormat, PublicKeyFormat, Wire,
+    };
     use crate::review::{
         FeeKind, Field, FieldValue, NetworkId, OperationKind, ParseStatus, ReviewAction,
         ReviewDocument, ReviewRequest, ReviewSection, Risk, RiskLevel, RiskSource,
@@ -362,17 +367,72 @@ mod tests {
 
     #[test]
     fn descriptor_and_session_config_round_trip() {
-        let descriptor = AppDescriptor {
-            module_id: "openledger.ethereum".into(),
-            module_version: "0.1.0".into(),
-            api_version: crate::manifest::API_VERSION,
-            review_schema_version: 1,
-            storage_schema_version: 1,
-            protocol_profiles: Vec::new(),
-            account_profiles: Vec::new(),
-            requested_capabilities: crate::manifest::CapabilitySet::default(),
-        };
-        assert_eq!(round_trip(&descriptor), descriptor);
+        let descriptors = [
+            AppDescriptor {
+                module_id: "openledger.virtual".into(),
+                module_version: "0.1.0".into(),
+                api_version: crate::manifest::API_VERSION,
+                review_schema_version: 1,
+                storage_schema_version: 1,
+                chain: None,
+                protocol_profiles: Vec::new(),
+                account_profiles: Vec::new(),
+                requested_capabilities: crate::manifest::CapabilitySet::default(),
+            },
+            AppDescriptor {
+                module_id: "openledger.ethereum".into(),
+                module_version: "0.1.0".into(),
+                api_version: crate::manifest::API_VERSION,
+                review_schema_version: 1,
+                storage_schema_version: 1,
+                chain: Some(ChainMetadata {
+                    chain_id: "ethereum".into(),
+                    native_ticker: "ETH".into(),
+                    icon_key: "eth".into(),
+                    public_key_format: PublicKeyFormat::Secp256k1Uncompressed65,
+                    private_key_export: Some(PrivateKeyExportFormat::Hex0xPrefix),
+                }),
+                protocol_profiles: Vec::new(),
+                account_profiles: vec![AccountProfile {
+                    network: "Ethereum".into(),
+                    account_type: "default".into(),
+                    default_path: "m/44'/60'/0'/0/0".into(),
+                    account_segment_index: 5,
+                    account_segment_hardened: false,
+                    derivation_scheme: DerivationScheme::Bip32Secp256k1,
+                    curve: Curve::Secp256k1,
+                }],
+                requested_capabilities: crate::manifest::CapabilitySet::default(),
+            },
+            AppDescriptor {
+                module_id: "openledger.near".into(),
+                module_version: "0.1.0".into(),
+                api_version: crate::manifest::API_VERSION,
+                review_schema_version: 1,
+                storage_schema_version: 1,
+                chain: Some(ChainMetadata {
+                    chain_id: "near".into(),
+                    native_ticker: "NEAR".into(),
+                    icon_key: "near".into(),
+                    public_key_format: PublicKeyFormat::Ed25519_32,
+                    private_key_export: None,
+                }),
+                protocol_profiles: Vec::new(),
+                account_profiles: vec![AccountProfile {
+                    network: "NEAR".into(),
+                    account_type: "ed25519".into(),
+                    default_path: "m/44'/397'/0'/0'/1'".into(),
+                    account_segment_index: 3,
+                    account_segment_hardened: true,
+                    derivation_scheme: DerivationScheme::Slip10Ed25519,
+                    curve: Curve::Ed25519,
+                }],
+                requested_capabilities: crate::manifest::CapabilitySet::default(),
+            },
+        ];
+        for descriptor in descriptors {
+            assert_eq!(round_trip(&descriptor), descriptor);
+        }
 
         let config = SessionConfig {
             session_id: 1,
@@ -390,13 +450,13 @@ mod tests {
             encode(&Event::Cancel {
                 reason: CancelReason::Locked
             }),
-            vec![0x01, 0x05, 0x01]
+            vec![0x02, 0x05, 0x01]
         );
         assert_eq!(
             encode(&Effect::Finished {
                 status: FinishStatus::Delivered
             }),
-            vec![0x01, 0x07, 0x00]
+            vec![0x02, 0x07, 0x00]
         );
     }
 

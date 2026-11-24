@@ -44,11 +44,10 @@
 
 use chain_app_api::{
     AppDescriptor, AppError, ChainApp, Curve, DeliveryAck, DerivationRule, DerivationScheme, Effect,
-    Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput, NetworkId, OperationKind,
-    OperationState, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewOutcome,
-    ReviewRequest, ReviewSection, ServiceResult, SessionConfig, Wire, API_VERSION,
+    Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto, KeyOutput, NetworkId,
+    OperationKind, OperationState, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument,
+    ReviewOutcome, ReviewRequest, ReviewSection, ServiceResult, SessionConfig, Wire, API_VERSION,
 };
-use open_ledger_crypto::{base58, bech32, hash160, secp256k1};
 
 pub mod flow;
 pub mod psbt;
@@ -226,7 +225,12 @@ impl AddressType {
     }
 
     /// 33 字节压缩公钥 → 地址。网络只换前缀，不换密钥。
-    fn encode(self, compressed_pubkey: &[u8], network: Network) -> Option<String> {
+    fn encode(
+        self,
+        compressed_pubkey: &[u8],
+        network: Network,
+        crypto: &dyn HostCrypto,
+    ) -> Option<String> {
         if compressed_pubkey.len() != 33 {
             return None;
         }
@@ -234,23 +238,27 @@ impl AddressType {
             AddressType::Legacy => {
                 let mut payload = Vec::with_capacity(21);
                 payload.push(network.p2pkh_version());
-                payload.extend_from_slice(&hash160::hash(compressed_pubkey));
-                base58::encode_check(&payload)
+                payload.extend_from_slice(&crypto.hash160(compressed_pubkey));
+                crypto.base58check_encode(&payload)
             }
             AddressType::NestedSegwit => {
                 let mut script = Vec::with_capacity(22);
                 script.push(0x00);
                 script.push(0x14);
-                script.extend_from_slice(&hash160::hash(compressed_pubkey));
+                script.extend_from_slice(&crypto.hash160(compressed_pubkey));
                 let mut payload = Vec::with_capacity(21);
                 payload.push(network.p2sh_version());
-                payload.extend_from_slice(&hash160::hash(&script));
-                base58::encode_check(&payload)
+                payload.extend_from_slice(&crypto.hash160(&script));
+                crypto.base58check_encode(&payload)
             }
-            AddressType::NativeSegwit => bech32::encode(network.hrp(), 0, &hash160::hash(compressed_pubkey)),
+            AddressType::NativeSegwit => crypto
+                .segwit_encode(network.hrp(), 0, &crypto.hash160(compressed_pubkey))
+                .ok()?,
             AddressType::Taproot => {
-                let output_key = secp256k1::taproot_output_key(&compressed_pubkey[1..]).ok()?;
-                bech32::encode_segwit(network.hrp(), 1, &output_key)
+                let mut x_only = [0u8; 32];
+                x_only.copy_from_slice(&compressed_pubkey[1..]);
+                let output_key = crypto.taproot_output_key(&x_only).ok()?;
+                crypto.segwit_encode(network.hrp(), 1, &output_key).ok()?
             }
         })
     }
@@ -433,6 +441,7 @@ impl BitcoinModule {
         p1: u8,
         p2: u8,
         data: &[u8],
+        crypto: &dyn HostCrypto,
     ) -> Result<Effect, AppError> {
         if p1 != 0x00 || p2 != PROTOCOL_VERSION {
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
@@ -446,12 +455,12 @@ impl BitcoinModule {
             let Some(flow) = self.flow.as_mut() else {
                 return Ok(self.emit(exchange_id, status(sw::BAD_STATE)));
             };
-            if let Err(code) = flow.receive(expect, data) {
+            if let Err(code) = flow.receive(expect, data, crypto) {
                 self.flow = None;
                 self.stage = Stage::Idle;
                 return Ok(self.emit(exchange_id, status(code)));
             }
-            return self.advance_flow();
+            return self.advance_flow(crypto);
         }
         let Some(request) = self.pending_request.take() else {
             return Ok(self.emit(exchange_id, status(sw::BAD_STATE)));
@@ -479,10 +488,10 @@ impl BitcoinModule {
     ///
     /// 每一轮只产出一个效果：要么发 `0xE000`、要么向宿主取公钥、要么挂审批，
     /// 要么以最终状态字收尾。
-    fn advance_flow(&mut self) -> Result<Effect, AppError> {
+    fn advance_flow(&mut self, crypto: &dyn HostCrypto) -> Result<Effect, AppError> {
         let exchange_id = self.flow_exchange;
         let action = match self.flow.as_mut() {
-            Some(flow) => flow.advance(),
+            Some(flow) => flow.advance(crypto),
             None => return Ok(self.emit(exchange_id, status(sw::BAD_STATE))),
         };
         match action {
@@ -520,7 +529,12 @@ impl BitcoinModule {
         }
     }
 
-    fn handle_apdu(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
+    fn handle_apdu(
+        &mut self,
+        exchange_id: ExchangeId,
+        bytes: &[u8],
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let apdu =
             Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
         // 等主机回答时只接受框架通道的 CONTINUE，别的命令一律状态错乱。
@@ -534,7 +548,7 @@ impl BitcoinModule {
             if apdu.ins != INS_CONTINUE {
                 return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
             }
-            return self.handle_continue(exchange_id, apdu.p1, apdu.p2, &apdu.data);
+            return self.handle_continue(exchange_id, apdu.p1, apdu.p2, &apdu.data, crypto);
         }
         if apdu.cla != CLA_BTC {
             return Ok(self.emit(exchange_id, status(sw::CLA_NOT_SUPPORTED)));
@@ -578,7 +592,7 @@ impl BitcoinModule {
                 };
                 self.flow = Some(sign_flow);
                 self.flow_exchange = exchange_id;
-                self.advance_flow()
+                self.advance_flow(crypto)
             }
             _ => Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS))),
         }
@@ -631,7 +645,11 @@ impl BitcoinModule {
     }
 
     /// `E1 00` 的两步取证：账户公钥 + 父公钥（父指纹），然后序列化 xpub。
-    fn handle_xpub_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_xpub_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         let Some(pending) = self.xpub_pending.take() else {
             return Err(AppError::InvalidEvent("no xpub request".into()));
         };
@@ -651,7 +669,7 @@ impl BitcoinModule {
             };
             // depth ≤ 1 时没有父公钥可取（m 或 m/purpose'），父指纹留零。
             if pending.path.len() <= 1 {
-                let payload = xpub_payload(&pending.path, &key.bytes, &chain_code, None)
+                let payload = xpub_payload(&pending.path, &key.bytes, &chain_code, None, crypto)
                     .unwrap_or_else(|| status(sw::UNKNOWN));
                 self.stage = Stage::Idle;
                 return Ok(self.emit(exchange_id, payload));
@@ -675,7 +693,7 @@ impl BitcoinModule {
             });
         }
         let (pubkey, chain_code) = pending.key.expect("checked above");
-        let payload = xpub_payload(&pending.path, &pubkey, &chain_code, Some(&key.bytes))
+        let payload = xpub_payload(&pending.path, &pubkey, &chain_code, Some(&key.bytes), crypto)
             .unwrap_or_else(|| status(sw::UNKNOWN));
         self.stage = Stage::Idle;
         Ok(self.emit(exchange_id, payload))
@@ -762,7 +780,11 @@ impl BitcoinModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 标准 SIGN_PSBT 流程：只接受公钥结果。
         if self.flow.is_some() {
             let ServiceResult::PublicKey(key) = result else {
@@ -771,11 +793,11 @@ impl BitcoinModule {
                 return Ok(self.emit(self.flow_exchange, status(sw::UNKNOWN)));
             };
             let outcome = match self.flow.as_mut() {
-                Some(flow) => flow.on_public_key(&key.bytes),
+                Some(flow) => flow.on_public_key(&key.bytes, crypto),
                 None => Err(sw::BAD_STATE),
             };
             return match outcome {
-                Ok(()) => self.advance_flow(),
+                Ok(()) => self.advance_flow(crypto),
                 Err(code) => {
                     self.flow = None;
                     self.stage = Stage::Idle;
@@ -788,7 +810,7 @@ impl BitcoinModule {
             self.stage = Stage::Idle;
             let payload = match result {
                 ServiceResult::PublicKey(key) => {
-                    match address_type.encode(&key.bytes, Network::Mainnet) {
+                    match address_type.encode(&key.bytes, Network::Mainnet, crypto) {
                         Some(address) => format!(
                             "{{\"address\":\"{address}\",\"public_key\":\"{}\",\"address_type\":\"{}\"}}",
                             hex::encode(&key.bytes),
@@ -810,7 +832,7 @@ impl BitcoinModule {
             self.stage = Stage::Idle;
             let payload = match result {
                 ServiceResult::PublicKey(key) if key.bytes.len() == 33 => {
-                    let mut out = hash160::hash(&key.bytes)[..4].to_vec();
+                    let mut out = crypto.hash160(&key.bytes)[..4].to_vec();
                     out.extend_from_slice(&status(sw::OK));
                     out
                 }
@@ -819,7 +841,7 @@ impl BitcoinModule {
             return Ok(self.emit(exchange_id, payload));
         }
         if self.xpub_pending.is_some() {
-            return self.handle_xpub_result(result);
+            return self.handle_xpub_result(result, crypto);
         }
         let key = match result {
             ServiceResult::PublicKey(key) => key,
@@ -833,7 +855,9 @@ impl BitcoinModule {
             }
         };
         let address = match self.pending.as_ref().and_then(|pending| {
-            pending.address_type.encode(&key.bytes, pending.network)
+            pending
+                .address_type
+                .encode(&key.bytes, pending.network, crypto)
         }) {
             Some(address) => address,
             None => {
@@ -900,7 +924,11 @@ impl BitcoinModule {
         })
     }
 
-    fn handle_review(&mut self, outcome: ReviewOutcome) -> Result<Effect, AppError> {
+    fn handle_review(
+        &mut self,
+        outcome: ReviewOutcome,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 标准 SIGN_PSBT 流程：批准后逐个 YIELD，拒绝则 6985。
         if self.flow.is_some() {
             let result = match (&mut self.flow, outcome) {
@@ -913,7 +941,7 @@ impl BitcoinModule {
                 _ => Err(sw::UNKNOWN),
             };
             return match result {
-                Ok(()) => self.advance_flow(),
+                Ok(()) => self.advance_flow(crypto),
                 Err(code) => {
                     self.flow = None;
                     self.stage = Stage::Idle;
@@ -946,18 +974,22 @@ impl ChainApp for BitcoinModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
             } => match self.stage {
-                Stage::Idle | Stage::AwaitHost => self.handle_apdu(exchange_id, &payload),
+                Stage::Idle | Stage::AwaitHost => self.handle_apdu(exchange_id, &payload, crypto),
                 _ => Err(AppError::InvalidEvent("busy".into())),
             },
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
-            Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
+            Event::ReviewResult { outcome, .. } => self.handle_review(outcome, crypto),
             // 发了 `0xE000` 之后必须挂起：回 `Finished` 会让 runtime 把会话标成
             // 结束，主机的 `F8 01` 就再也进不来。
             Event::Delivered { ack, .. } => {
@@ -1021,6 +1053,7 @@ fn xpub_payload(
     pubkey: &[u8],
     chain_code: &[u8; 32],
     parent_pubkey: Option<&[u8]>,
+    crypto: &dyn HostCrypto,
 ) -> Option<Vec<u8>> {
     if pubkey.len() != 33 {
         return None;
@@ -1032,7 +1065,7 @@ fn xpub_payload(
     let parent_fingerprint: [u8; 4] = parent_pubkey
         .and_then(|bytes| bytes.get(..33))
         .map(|bytes| {
-            let digest = hash160::hash(bytes);
+            let digest = crypto.hash160(bytes);
             [digest[0], digest[1], digest[2], digest[3]]
         })
         .unwrap_or([0u8; 4]);
@@ -1043,7 +1076,7 @@ fn xpub_payload(
     body.extend_from_slice(&path.last().copied().unwrap_or(0).to_be_bytes());
     body.extend_from_slice(chain_code);
     body.extend_from_slice(pubkey);
-    let mut payload = base58::encode_check(&body).into_bytes();
+    let mut payload = crypto.base58check_encode(&body).into_bytes();
     payload.extend_from_slice(&status(sw::OK));
     Some(payload)
 }
@@ -1083,6 +1116,15 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "bitcoin".into(),
+            native_ticker: "BTC".into(),
+            icon_key: "btc".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Secp256k1Compressed33,
+            private_key_export: Some(
+                chain_app_api::PrivateKeyExportFormat::BitcoinWifCompressedMainnet,
+            ),
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "Bitcoin".into(),
             version: "2.4.0".into(),
@@ -1109,6 +1151,8 @@ pub fn descriptor() -> AppDescriptor {
                 network: "Bitcoin".into(),
                 account_type: address_type.as_str().into(),
                 default_path: format!("m/{}'/0'/0'/0/0", address_type.purpose()),
+                account_segment_index: 5,
+                account_segment_hardened: false,
                 derivation_scheme: DerivationScheme::Bip32Secp256k1,
                 curve: Curve::Secp256k1,
             })
@@ -1169,6 +1213,11 @@ impl chain_app_api::ModuleFactory for BitcoinFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_ledger_crypto::NativeHostCrypto;
+
+    fn crypto() -> NativeHostCrypto {
+        NativeHostCrypto
+    }
 
     fn delivered(exchange_id: ExchangeId) -> Event {
         Event::Delivered {
@@ -1207,18 +1256,18 @@ mod tests {
         assert_eq!(state, OperationState::Collecting);
         assert_eq!(payload, vec![0x10, 0xAA, 0xBB, 0xE0, 0x00]);
 
-        assert!(matches!(module.step(delivered(7)), Ok(Effect::AwaitInput)));
+        assert!(matches!(module.step(delivered(7), &crypto()), Ok(Effect::AwaitInput)));
 
         let (exchange, payload, state) = emit_parts(
             module
-                .step(wire(8, vec![0xF8, 0x01, 0x00, 0x01, 0x00]))
+                .step(wire(8, vec![0xF8, 0x01, 0x00, 0x01, 0x00]), &crypto())
                 .unwrap(),
         );
         assert_eq!(exchange, 8);
         assert_eq!(payload, vec![0x90, 0x00]);
         assert_eq!(state, OperationState::Final);
         assert!(matches!(
-            module.step(delivered(8)),
+            module.step(delivered(8), &crypto()),
             Ok(Effect::Finished { .. })
         ));
     }
@@ -1229,7 +1278,7 @@ mod tests {
     fn continue_accepts_a_case_one_apdu_without_lc() {
         let mut module = BitcoinModule::new();
         module.yield_to_host(1, &[0x01]);
-        let (_, payload, _) = emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x01])).unwrap());
+        let (_, payload, _) = emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x01]), &crypto()).unwrap());
         assert_eq!(payload, status(sw::OK));
     }
 
@@ -1238,7 +1287,7 @@ mod tests {
     fn continue_without_pending_request_is_bad_state() {
         let mut module = BitcoinModule::new();
         let (_, payload, _) =
-            emit_parts(module.step(wire(1, vec![0xF8, 0x01, 0x00, 0x01, 0x00])).unwrap());
+            emit_parts(module.step(wire(1, vec![0xF8, 0x01, 0x00, 0x01, 0x00]), &crypto()).unwrap());
         assert_eq!(payload, status(sw::BAD_STATE));
     }
 
@@ -1248,7 +1297,7 @@ mod tests {
         let mut module = BitcoinModule::new();
         module.yield_to_host(1, &[0x01]);
         let (_, payload, _) =
-            emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x00, 0x00])).unwrap());
+            emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x00, 0x00]), &crypto()).unwrap());
         assert_eq!(payload, status(sw::WRONG_P1_P2));
     }
 
@@ -1258,7 +1307,7 @@ mod tests {
         let mut module = BitcoinModule::new();
         module.yield_to_host(1, &[0x01]);
         let (_, payload, _) =
-            emit_parts(module.step(wire(2, vec![0xE1, 0x40, 0x00, 0x00, 0x00])).unwrap());
+            emit_parts(module.step(wire(2, vec![0xE1, 0x40, 0x00, 0x00, 0x00]), &crypto()).unwrap());
         assert_eq!(payload, status(sw::BAD_STATE));
     }
 
@@ -1268,7 +1317,7 @@ mod tests {
         let mut module = BitcoinModule::new();
         module.yield_to_host(1, &[0x01]);
         let (_, payload, _) =
-            emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x01, 0x01, 0x00])).unwrap());
+            emit_parts(module.step(wire(2, vec![0xF8, 0x01, 0x00, 0x01, 0x01, 0x00]), &crypto()).unwrap());
         assert_eq!(payload, status(sw::WRONG_DATA));
     }
 }

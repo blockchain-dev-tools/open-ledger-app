@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chain_app_api::manifest::{AppDescriptor, CapabilitySet, Wire};
 use chain_app_api::{
     AppError, CancelReason, ChainApp, DeliveryAck, EcdhRequest, Effect, Event, ExchangeId,
-    FinishStatus, KeyService, LocalCommand, ModuleFactory, OperationState, PublicKey,
+    FinishStatus, HostCrypto, KeyService, LocalCommand, ModuleFactory, OperationState, PublicKey,
     PublicKeyRequest, ReviewAction, ReviewDocument, ReviewId, ReviewOutcome, ReviewRequest,
     ServiceResult, SessionConfig, SessionId, SignAuthorization, SignOperation, StorageOp,
     StorageScope, StorageService,
@@ -99,6 +99,7 @@ pub struct Runtime {
     sessions: HashMap<SessionId, Session>,
     next_session: SessionId,
     keys: Arc<dyn KeyService>,
+    crypto: Arc<dyn HostCrypto>,
     storage: Box<dyn StorageService>,
 }
 
@@ -107,6 +108,7 @@ impl Runtime {
         vault: impl Into<String>,
         budget: Budget,
         keys: Arc<dyn KeyService>,
+        crypto: Arc<dyn HostCrypto>,
         storage: Box<dyn StorageService>,
     ) -> Self {
         Self {
@@ -118,6 +120,7 @@ impl Runtime {
             sessions: HashMap::new(),
             next_session: 1,
             keys,
+            crypto,
             storage,
         }
     }
@@ -371,7 +374,15 @@ impl Runtime {
     fn pump(&mut self, session_id: SessionId, first: Event) -> Result<RuntimeReply, RuntimeError> {
         let mut event = first;
         for _ in 0..self.budget.max_steps_per_call {
-            let effect = self.session_mut(session_id)?.app.step(event)?;
+            // `crypto` 与 `sessions` 是不同字段，拆开借用避免把宿主原语克隆进热路径。
+            let effect = {
+                let crypto = self.crypto.as_ref();
+                let session = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or(RuntimeError::UnknownSession)?;
+                session.app.step(event, crypto)?
+            };
             match effect {
                 Effect::NeedPublicKey {
                     service_id,

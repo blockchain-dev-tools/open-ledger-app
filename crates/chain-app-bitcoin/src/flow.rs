@@ -9,11 +9,10 @@
 //! `DEFAULT` / `ALL`，一笔最多 16 个输入/输出。注册钱包、多签、MuSig2 不在本期。
 
 use chain_app_api::{
-    Curve, DerivationScheme, FeeKind, Field, FieldValue, KeyOutput, NetworkId, OperationKind,
-    ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewRequest, ReviewSection,
-    Risk, RiskLevel, RiskSource, Signature, SignOperation, SignPlan, SignScheme,
+    Curve, DerivationScheme, FeeKind, Field, FieldValue, HostCrypto, KeyOutput, NetworkId,
+    OperationKind, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewRequest,
+    ReviewSection, Risk, RiskLevel, RiskSource, Signature, SignOperation, SignPlan, SignScheme,
 };
-use open_ledger_crypto::{base58, bech32, sha256};
 
 use crate::psbt::{
     self, address_type_for_template, bip143_sighash, bip341_sighash, legacy_sighash,
@@ -206,7 +205,7 @@ impl SignFlow {
     }
 
     /// 下一个动作。调用方在每次投递/服务/审批之后重新调用。
-    pub fn advance(&mut self) -> FlowAction {
+    pub fn advance(&mut self, crypto: &dyn HostCrypto) -> FlowAction {
         if self.gather.is_some() {
             return FlowAction::Request {
                 bytes: vec![0xA0],
@@ -271,18 +270,18 @@ impl SignFlow {
                 bytes: preimage_request(&self.pending_leaf),
                 expect: RequestKind::Preimage,
             },
-            Step::Verify => match self.build_jobs() {
+            Step::Verify => match self.build_jobs(crypto) {
                 Ok(()) => {
                     self.job_cursor = 0;
                     self.step = Step::Derive;
-                    self.advance()
+                    self.advance(crypto)
                 }
                 Err(status) => self.fail(status),
             },
             Step::Derive => {
                 if self.job_cursor >= self.jobs.len() {
                     self.step = Step::Review;
-                    return self.advance();
+                    return self.advance(crypto);
                 }
                 let job = &self.jobs[self.job_cursor];
                 FlowAction::NeedKey(PublicKeyRequest {
@@ -293,7 +292,7 @@ impl SignFlow {
                     include_chain_code: false,
                 })
             }
-            Step::Review => match self.build_review() {
+            Step::Review => match self.build_review(crypto) {
                 Ok(request) => FlowAction::Review(Box::new(request)),
                 Err(status) => self.fail(status),
             },
@@ -313,7 +312,12 @@ impl SignFlow {
     }
 
     /// 处理主机的 `F8 01` 应答。
-    pub fn receive(&mut self, kind: RequestKind, data: &[u8]) -> Result<(), u16> {
+    pub fn receive(
+        &mut self,
+        kind: RequestKind,
+        data: &[u8],
+        crypto: &dyn HostCrypto,
+    ) -> Result<(), u16> {
         if let Some(gather) = self.gather.as_mut() {
             if kind != RequestKind::MoreElements {
                 return Err(crate::sw::BAD_STATE);
@@ -337,8 +341,8 @@ impl SignFlow {
                     | Step::InputCommitPreimage(_)
                     | Step::OutputCommitPreimage(_)
                     | Step::MapKeyPreimage
-                    | Step::MapValuePreimage => self.complete_preimage(gather.data),
-                    _ => self.complete_leaf(gather.data),
+                    | Step::MapValuePreimage => self.complete_preimage(gather.data, crypto),
+                    _ => self.complete_leaf(gather.data, crypto),
                 };
             }
             return Ok(());
@@ -362,7 +366,7 @@ impl SignFlow {
                     });
                     return Ok(());
                 }
-                self.complete_preimage(bytes)
+                self.complete_preimage(bytes, crypto)
             }
             (RequestKind::LeafProof, _) => {
                 let mut reader = Reader::new(data);
@@ -382,7 +386,7 @@ impl SignFlow {
                     });
                     return Ok(());
                 }
-                self.complete_leaf(proof)
+                self.complete_leaf(proof, crypto)
             }
             (RequestKind::Yield, Step::Yield) => {
                 if !data.is_empty() {
@@ -396,7 +400,7 @@ impl SignFlow {
     }
 
     /// 宿主返回的公钥：先核对是不是 PSBT 里声称的那一个，再核对脚本。
-    pub fn on_public_key(&mut self, bytes: &[u8]) -> Result<(), u16> {
+    pub fn on_public_key(&mut self, bytes: &[u8], crypto: &dyn HostCrypto) -> Result<(), u16> {
         if self.step != Step::Derive || self.job_cursor >= self.jobs.len() {
             return Err(crate::sw::BAD_STATE);
         }
@@ -405,12 +409,12 @@ impl SignFlow {
         if bytes != job.pubkey.as_slice() {
             return Err(crate::sw::WRONG_DATA);
         }
-        let expected = script_pubkey(policy.address_type, bytes).ok_or(crate::sw::WRONG_DATA)?;
+        let expected = script_pubkey(policy.address_type, bytes, crypto).ok_or(crate::sw::WRONG_DATA)?;
         if expected != job.script {
             return Err(crate::sw::WRONG_DATA);
         }
         if let Some(index) = job.input {
-            let digest = self.input_sighash(index, bytes)?;
+            let digest = self.input_sighash(index, bytes, crypto)?;
             let hash_type = self.input_hash_type(index);
             self.operations.push(SignOperation {
                 operation_id: index as u32 + 1,
@@ -468,10 +472,10 @@ impl SignFlow {
 
     // ── 应答完成后的状态推进 ──────────────────────────────────────────
 
-    fn complete_preimage(&mut self, bytes: Vec<u8>) -> Result<(), u16> {
+    fn complete_preimage(&mut self, bytes: Vec<u8>, crypto: &dyn HostCrypto) -> Result<(), u16> {
         match self.step {
             Step::Policy => {
-                if sha256::hash(&bytes) != self.wallet_id {
+                if crypto.sha256(&bytes) != self.wallet_id {
                     return Err(crate::sw::WRONG_DATA);
                 }
                 let header =
@@ -568,7 +572,7 @@ impl SignFlow {
         Ok(())
     }
 
-    fn complete_leaf(&mut self, proof: Vec<u8>) -> Result<(), u16> {
+    fn complete_leaf(&mut self, proof: Vec<u8>, crypto: &dyn HostCrypto) -> Result<(), u16> {
         let nodes: Vec<[u8; 32]> = proof.as_chunks::<32>().0.to_vec();
         let (root, size, index) = match self.step {
             Step::KeyProof => (self.keys_root(), 1, 0),
@@ -586,7 +590,7 @@ impl SignFlow {
             ),
             _ => return Err(crate::sw::BAD_STATE),
         };
-        if !verify_leaf(&root, size, index, &self.pending_leaf, &nodes) {
+        if !verify_leaf(&root, size, index, &self.pending_leaf, &nodes, crypto) {
             return Err(crate::sw::WRONG_DATA);
         }
         self.step = match self.step {
@@ -645,7 +649,7 @@ impl SignFlow {
 
     // ── 解析并校验交易 ────────────────────────────────────────────────
 
-    fn build_jobs(&mut self) -> Result<(), u16> {
+    fn build_jobs(&mut self, crypto: &dyn HostCrypto) -> Result<(), u16> {
         let policy = self.policy.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let global = &self.maps[0];
 
@@ -692,7 +696,7 @@ impl SignFlow {
                 .map(|bytes| read_u32_le(bytes).ok_or(crate::sw::WRONG_DATA))
                 .transpose()?
                 .unwrap_or(0xFFFF_FFFF);
-            let prevout = previous_output(map, vout, &txid)?;
+            let prevout = previous_output(map, vout, &txid, crypto)?;
             inputs.push(psbt::TxIn {
                 previous_output: psbt::OutPoint { txid, vout },
                 script_sig: Vec::new(),
@@ -769,34 +773,38 @@ impl SignFlow {
             .unwrap_or(0)
     }
 
-    fn input_sighash(&self, index: usize, pubkey: &[u8]) -> Result<[u8; 32], u16> {
+    fn input_sighash(
+        &self,
+        index: usize,
+        pubkey: &[u8],
+        crypto: &dyn HostCrypto,
+    ) -> Result<[u8; 32], u16> {
         let policy = self.policy.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let tx = self.tx.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let prevout = self.prevouts.get(index).ok_or(crate::sw::WRONG_DATA)?;
         let hash_type = self.input_hash_type(index);
         match policy.address_type {
-            AddressType::Taproot => {
-                bip341_sighash(tx, index, &self.prevouts, hash_type).ok_or(crate::sw::WRONG_DATA)
-            }
+            AddressType::Taproot => bip341_sighash(tx, index, &self.prevouts, hash_type, crypto)
+                .ok_or(crate::sw::WRONG_DATA),
             AddressType::NativeSegwit | AddressType::NestedSegwit => {
                 if hash_type != 0 && hash_type != 1 {
                     return Err(crate::sw::WRONG_DATA);
                 }
-                let script_code = script_code_p2wpkh(pubkey);
-                bip143_sighash(tx, index, &script_code, prevout.value, 1)
+                let script_code = script_code_p2wpkh(pubkey, crypto);
+                bip143_sighash(tx, index, &script_code, prevout.value, 1, crypto)
                     .ok_or(crate::sw::WRONG_DATA)
             }
             AddressType::Legacy => {
                 if hash_type != 0 && hash_type != 1 {
                     return Err(crate::sw::WRONG_DATA);
                 }
-                legacy_sighash(tx, index, &prevout.script_pubkey, 1)
+                legacy_sighash(tx, index, &prevout.script_pubkey, 1, crypto)
                     .ok_or(crate::sw::WRONG_DATA)
             }
         }
     }
 
-    fn build_review(&self) -> Result<ReviewRequest, u16> {
+    fn build_review(&self, crypto: &dyn HostCrypto) -> Result<ReviewRequest, u16> {
         let policy = self.policy.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let tx = self.tx.as_ref().ok_or(crate::sw::BAD_STATE)?;
         let network_name = policy.network.display_name();
@@ -865,7 +873,7 @@ impl SignFlow {
             fields.push(Field {
                 label_key: "review.field.input_address".into(),
                 value: FieldValue::Address {
-                    value: display_script(&prevout.script_pubkey, policy.network),
+                    value: display_script(&prevout.script_pubkey, policy.network, crypto),
                     network: network_name.into(),
                     role: "input".into(),
                 },
@@ -903,7 +911,7 @@ impl SignFlow {
             fields.push(Field {
                 label_key: "review.field.output_address".into(),
                 value: FieldValue::Address {
-                    value: display_script(&output.script_pubkey, policy.network),
+                    value: display_script(&output.script_pubkey, policy.network, crypto),
                     network: network_name.into(),
                     role: if change_job.is_some() {
                         "change".into()
@@ -933,7 +941,7 @@ impl SignFlow {
             .jobs
             .iter()
             .find(|job| job.input.is_some())
-            .and_then(|job| policy.address_type.encode(&job.pubkey, policy.network));
+            .and_then(|job| policy.address_type.encode(&job.pubkey, policy.network, crypto));
 
         Ok(ReviewRequest {
             document: ReviewDocument {
@@ -1102,7 +1110,12 @@ fn fee_rate(tx: &Tx, address_type: AddressType, fee: u64) -> u64 {
 
 /// `PSBT_IN_WITNESS_UTXO` 优先；没有就解析 `PSBT_IN_NON_WITNESS_UTXO`，
 /// 并校验它确实就是 `prev_txid` 指向的那笔交易。
-fn previous_output(map: &MapBuf, vout: u32, prev_txid: &[u8; 32]) -> Result<TxOut, u16> {
+fn previous_output(
+    map: &MapBuf,
+    vout: u32,
+    prev_txid: &[u8; 32],
+    crypto: &dyn HostCrypto,
+) -> Result<TxOut, u16> {
     if let Some(bytes) = map.get(&[IN_WITNESS_UTXO]) {
         let mut reader = Reader::new(bytes);
         let value = reader.u64_le().ok_or(crate::sw::WRONG_DATA)?;
@@ -1117,7 +1130,7 @@ fn previous_output(map: &MapBuf, vout: u32, prev_txid: &[u8; 32]) -> Result<TxOu
     }
     let raw = map.get(&[IN_NON_WITNESS_UTXO]).ok_or(crate::sw::WRONG_DATA)?;
     let tx = Tx::parse(raw).ok_or(crate::sw::WRONG_DATA)?;
-    if &tx.txid() != prev_txid {
+    if &tx.txid(crypto) != prev_txid {
         return Err(crate::sw::WRONG_DATA);
     }
     tx.outputs
@@ -1224,28 +1237,34 @@ fn sighash_label(address_type: AddressType, hash_type: u8) -> String {
 }
 
 /// 把常见 `scriptPubKey` 渲染成地址；认不出时回退成十六进制。
-fn display_script(script: &[u8], network: Network) -> String {
+fn display_script(script: &[u8], network: Network, crypto: &dyn HostCrypto) -> String {
     match script {
         [0x76, 0xA9, 0x14, hash @ .., 0x88, 0xAC] if hash.len() == 20 => {
             let mut payload = Vec::with_capacity(21);
             payload.push(network.p2pkh_version());
             payload.extend_from_slice(hash);
-            base58::encode_check(&payload)
+            crypto.base58check_encode(&payload)
         }
         [0xA9, 0x14, hash @ .., 0x87] if hash.len() == 20 => {
             let mut payload = Vec::with_capacity(21);
             payload.push(network.p2sh_version());
             payload.extend_from_slice(hash);
-            base58::encode_check(&payload)
+            crypto.base58check_encode(&payload)
         }
         [0x00, 0x14, program @ ..] if program.len() == 20 => {
-            bech32::encode(network.hrp(), 0, program)
+            crypto
+                .segwit_encode(network.hrp(), 0, program)
+                .unwrap_or_else(|_| hex::encode(script))
         }
         [0x00, 0x20, program @ ..] if program.len() == 32 => {
-            bech32::encode(network.hrp(), 0, program)
+            crypto
+                .segwit_encode(network.hrp(), 0, program)
+                .unwrap_or_else(|_| hex::encode(script))
         }
         [0x51, 0x20, program @ ..] if program.len() == 32 => {
-            bech32::encode_segwit(network.hrp(), 1, program)
+            crypto
+                .segwit_encode(network.hrp(), 1, program)
+                .unwrap_or_else(|_| hex::encode(script))
         }
         _ => hex::encode(script),
     }
@@ -1254,6 +1273,11 @@ fn display_script(script: &[u8], network: Network) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_ledger_crypto::NativeHostCrypto;
+
+    fn crypto() -> NativeHostCrypto {
+        NativeHostCrypto
+    }
 
     fn minimal_header() -> Vec<u8> {
         let mut data = Vec::new();
@@ -1273,7 +1297,7 @@ mod tests {
     fn start_accepts_the_minimal_header_and_asks_for_the_policy() {
         let data = minimal_header();
         let mut flow = SignFlow::start(&data).expect("header must parse");
-        match flow.advance() {
+        match flow.advance(&crypto()) {
             FlowAction::Request { bytes, expect } => {
                 assert_eq!(expect, RequestKind::Preimage);
                 assert_eq!(bytes[0], 0x40);

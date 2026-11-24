@@ -285,21 +285,35 @@ pub struct ChainHost {
 
 impl ChainHost {
     fn new() -> Result<Self, String> {
-        Self::assemble(vec![
-            Arc::new(chain_app_ethereum::EthereumFactory) as Arc<dyn ModuleFactory>,
+        let factories: Vec<Arc<dyn ModuleFactory>> = vec![
+            #[cfg(feature = "eth")]
+            Arc::new(chain_app_ethereum::EthereumFactory),
+            #[cfg(feature = "btc")]
             Arc::new(chain_app_bitcoin::BitcoinFactory),
+            #[cfg(feature = "sol")]
             Arc::new(chain_app_solana::SolanaFactory),
+            #[cfg(feature = "tron")]
             Arc::new(chain_app_tron::TronFactory),
+            #[cfg(feature = "sui")]
             Arc::new(chain_app_sui::SuiFactory),
+            #[cfg(feature = "near")]
             Arc::new(chain_app_near::NearFactory),
+            #[cfg(feature = "ton")]
             Arc::new(chain_app_ton::TonFactory),
-        ])
+        ];
+        Self::assemble(factories)
     }
 
     fn assemble(factories: Vec<Arc<dyn ModuleFactory>>) -> Result<Self, String> {
+        // 默认打开首个注册模块：启用 `eth` 时就是 `openledger.ethereum`，
+        // 未启用时退到当前编译进来的第一条链。
+        let default_module = factories
+            .first()
+            .map(|factory| factory.describe().module_id)
+            .ok_or_else(|| "no chain module compiled in".to_string())?;
         let keys = Arc::new(HostKeyService::new());
         let key_service: Arc<dyn KeyService> = keys.clone();
-        let mut runtime = Runtime::new("default", Budget::default(), key_service, Box::new(NoStorage));
+        let mut runtime = Runtime::new("default", Budget::default(), key_service, Arc::new(open_ledger_crypto::NativeHostCrypto), Box::new(NoStorage));
         for factory in factories {
             runtime
                 .register_module(factory, &host_policy())
@@ -311,7 +325,7 @@ impl ChainHost {
             sessions: HashMap::new(),
             active: None,
         };
-        host.open(MODULE_ID)?;
+        host.open(&default_module)?;
         Ok(host)
     }
 
@@ -375,20 +389,34 @@ impl ChainHost {
 /// 只用「编码后的模块」装配宿主：真实 APDU 会完整走一遍 Event/Effect 的字节。
 ///
 /// 测试专用；换成动态库或 WASM 载体时，替换的就是这里的装配方式。
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "eth",
+    feature = "btc",
+    feature = "sol",
+    feature = "tron",
+    feature = "sui"
+))]
 impl ChainHost {
     fn new_encoded() -> Result<Self, String> {
         use chain_app_api::wire::EncodedFactory;
-        Self::assemble(vec![
-            Arc::new(EncodedFactory::new(chain_app_ethereum::EthereumFactory))
-                as Arc<dyn ModuleFactory>,
+        let factories: Vec<Arc<dyn ModuleFactory>> = vec![
+            #[cfg(feature = "eth")]
+            Arc::new(EncodedFactory::new(chain_app_ethereum::EthereumFactory)),
+            #[cfg(feature = "btc")]
             Arc::new(EncodedFactory::new(chain_app_bitcoin::BitcoinFactory)),
+            #[cfg(feature = "sol")]
             Arc::new(EncodedFactory::new(chain_app_solana::SolanaFactory)),
+            #[cfg(feature = "tron")]
             Arc::new(EncodedFactory::new(chain_app_tron::TronFactory)),
+            #[cfg(feature = "sui")]
             Arc::new(EncodedFactory::new(chain_app_sui::SuiFactory)),
+            #[cfg(feature = "near")]
             Arc::new(EncodedFactory::new(chain_app_near::NearFactory)),
+            #[cfg(feature = "ton")]
             Arc::new(EncodedFactory::new(chain_app_ton::TonFactory)),
-        ])
+        ];
+        Self::assemble(factories)
     }
 }
 
@@ -757,6 +785,88 @@ pub unsafe extern "C" fn chain_host_free(host: *mut ChainHost) {
     }
 }
 
+/// 列出本次编译进来的链 App 及其客观元数据。
+///
+/// 返回 JSON（顶层 `"schema_version": 1`）；无活动模块时也返回空列表而非 null。
+/// Dart 侧只把它当作可选能力：旧动态库缺该符号时必须降级为空列表。
+#[no_mangle]
+pub extern "C" fn chain_host_list_apps(_host: *mut ChainHost) -> *mut FfiResult {
+    let apps: Vec<String> = vec![
+        #[cfg(feature = "eth")]
+        app_json(chain_app_ethereum::descriptor()),
+        #[cfg(feature = "btc")]
+        app_json(chain_app_bitcoin::descriptor()),
+        #[cfg(feature = "sol")]
+        app_json(chain_app_solana::descriptor()),
+        #[cfg(feature = "tron")]
+        app_json(chain_app_tron::descriptor()),
+        #[cfg(feature = "sui")]
+        app_json(chain_app_sui::descriptor()),
+        #[cfg(feature = "near")]
+        app_json(chain_app_near::descriptor()),
+        #[cfg(feature = "ton")]
+        app_json(chain_app_ton::descriptor()),
+    ];
+    let json = format!(
+        "{{\"schema_version\":1,\"apps\":[{}]}}",
+        apps.join(",")
+    );
+    FfiResult::ok(json).into_ptr()
+}
+
+#[cfg(any(
+    test,
+    feature = "eth",
+    feature = "btc",
+    feature = "sol",
+    feature = "tron",
+    feature = "sui",
+    feature = "near",
+    feature = "ton"
+))]
+fn app_json(descriptor: chain_app_api::AppDescriptor) -> String {
+    use chain_app_api::{PrivateKeyExportFormat, PublicKeyFormat};
+    let (chain_id, ticker, icon, key_format, export) = match descriptor.chain {
+        Some(chain) => {
+            let key_format = match chain.public_key_format {
+                PublicKeyFormat::Secp256k1Uncompressed65 => "\"secp256k1_uncompressed_65\"",
+                PublicKeyFormat::Secp256k1Compressed33 => "\"secp256k1_compressed_33\"",
+                PublicKeyFormat::Ed25519_32 => "\"ed25519_32\"",
+            };
+            let export = match chain.private_key_export {
+                Some(PrivateKeyExportFormat::Hex0xPrefix) => "\"hex_0x_prefix\"",
+                Some(PrivateKeyExportFormat::HexBare) => "\"hex_bare\"",
+                Some(PrivateKeyExportFormat::BitcoinWifCompressedMainnet) => {
+                    "\"bitcoin_wif_compressed_mainnet\""
+                }
+                Some(PrivateKeyExportFormat::SolanaKeypairBase58) => {
+                    "\"solana_keypair_base58\""
+                }
+                Some(PrivateKeyExportFormat::SuiBech32) => "\"sui_bech32\"",
+                None => "null",
+            };
+            (
+                chain.chain_id,
+                chain.native_ticker,
+                chain.icon_key,
+                key_format,
+                export,
+            )
+        }
+        None => (String::new(), String::new(), String::new(), "null", "null"),
+    };
+    format!(
+        "{{\"module_id\":\"{}\",\"module_version\":\"{}\",\"chain_id\":\"{}\",\"native_ticker\":\"{}\",\"icon_key\":\"{}\",\"public_key_format\":{},\"private_key_export\":{}}}",
+        json_escape(&descriptor.module_id),
+        json_escape(&descriptor.module_version),
+        json_escape(&chain_id),
+        json_escape(&ticker),
+        json_escape(&icon),
+        key_format,
+        export
+    )
+}
+
 /// 设置 seed（64 字节的十六进制）。空字符串表示锁定并清空 seed。
 ///
 /// # Safety
@@ -976,6 +1086,7 @@ pub unsafe extern "C" fn chain_host_lock(host: *mut ChainHost) -> *mut FfiResult
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 mod tests {
     use std::ffi::CString;
 
@@ -984,6 +1095,7 @@ mod tests {
     const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon \
                             abandon abandon abandon abandon abandon about";
     /// 协议响应里的地址是 40 字符 ASCII，不带 `0x`（与官方 app-ethereum 一致）。
+    #[cfg(feature = "eth")]
     const EXPECTED_ADDRESS: &str = "9858EfFD232B4033E47d90003D41EC34EcaEda94";
 
     fn seed_hex() -> String {
@@ -991,6 +1103,7 @@ mod tests {
     }
 
     /// 与真机基线一致的 GET_PUBLIC_KEY（P1=0x00, 无路径）。
+    #[cfg(feature = "eth")]
     fn get_public_key() -> Vec<u8> {
         vec![0xE0, 0x02, 0x00, 0x00, 0x00]
     }
@@ -1033,6 +1146,7 @@ mod tests {
         hex::decode(&rest[..end]).unwrap()
     }
 
+    #[cfg(feature = "eth")]
     #[test]
     fn returns_the_same_address_as_the_device_baseline() {
         let host = chain_host_new();
@@ -1052,6 +1166,7 @@ mod tests {
         unsafe { chain_host_free(host) };
     }
 
+    #[cfg(feature = "eth")]
     #[test]
     fn locked_host_answers_security_status_instead_of_a_key() {
         let host = chain_host_new();
@@ -1064,6 +1179,7 @@ mod tests {
         unsafe { chain_host_free(host) };
     }
 
+    #[cfg(feature = "eth")]
     #[test]
     fn confirmation_parks_a_review_and_rejection_returns_user_denied() {
         let host = chain_host_new();
@@ -1091,6 +1207,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eth")]
     #[test]
     fn unknown_ins_is_rejected_by_the_module_not_by_the_adapter() {
         let host = chain_host_new();
@@ -1102,6 +1219,7 @@ mod tests {
         unsafe { chain_host_free(host) };
     }
 
+    #[cfg(feature = "eth")]
     #[test]
     fn chain_code_is_only_appended_for_p2_one() {
         let host = chain_host_new();
@@ -1122,6 +1240,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "btc")]
     #[test]
     fn bitcoin_app_opens_and_returns_a_p2wpkh_address() {
         let host = chain_host_new();
@@ -1143,6 +1262,7 @@ mod tests {
     }
 
     /// 四种地址格式各走一遍宿主：确保 P2 映射与官方 app 一致。
+    #[cfg(feature = "btc")]
     #[test]
     fn bitcoin_host_answers_all_four_address_formats() {
         let host = chain_host_new();
@@ -1345,6 +1465,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "sol")]
     #[test]
     fn solana_module_returns_the_bare_pubkey_and_signs_after_approval() {
         let host = chain_host_new();
@@ -1389,6 +1510,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sui")]
     #[test]
     fn sui_module_returns_the_sui_address() {
         let host = chain_host_new();
@@ -1455,6 +1577,7 @@ mod tests {
         unsafe { chain_host_free(host) };
     }
 
+    #[cfg(feature = "tron")]
     #[test]
     fn tron_module_returns_the_address_and_signs_a_hash() {
         let host = chain_host_new();
@@ -1520,6 +1643,13 @@ mod tests {
             .to_string()
     }
 
+    #[cfg(all(
+        feature = "eth",
+        feature = "btc",
+        feature = "sol",
+        feature = "tron",
+        feature = "sui"
+    ))]
     #[test]
     fn local_account_derivation_matches_every_chain_library() {
         let host = chain_host_new();
@@ -1609,6 +1739,13 @@ mod tests {
 
     /// 同一串真实 APDU 分别喂给「直连模块」和「编码后模块」的宿主，
     /// 断言两条链路逐字节一致：这说明 Event/Effect 的线格式足以承载全部流量。
+    #[cfg(all(
+        feature = "eth",
+        feature = "btc",
+        feature = "sol",
+        feature = "tron",
+        feature = "sui"
+    ))]
     #[test]
     fn serialised_module_boundary_matches_the_direct_path() {
         let direct = chain_host_new();
@@ -1663,5 +1800,73 @@ mod tests {
             chain_host_free(direct);
             chain_host_free(encoded);
         }
+    }
+
+    #[test]
+    fn list_apps_returns_schema_and_compiled_chains() {
+        let json = unsafe {
+            let result = chain_host_list_apps(ptr::null_mut());
+            assert!(!result.is_null());
+            let result_ref = &*result;
+            assert_eq!(result_ref.error_code, 0, "{}", error_msg(result_ref));
+            let data = CStr::from_ptr(result_ref.data).to_str().unwrap().to_string();
+            crate::types::free_ffi_result(result);
+            data
+        };
+        assert!(json.starts_with("{\"schema_version\":1,\"apps\":["), "{json}");
+        assert!(json.ends_with("]}"), "{json}");
+
+        let expected = [
+            (cfg!(feature = "eth"), "ethereum"),
+            (cfg!(feature = "btc"), "bitcoin"),
+            (cfg!(feature = "sol"), "solana"),
+            (cfg!(feature = "tron"), "tron"),
+            (cfg!(feature = "sui"), "sui"),
+            (cfg!(feature = "near"), "near"),
+            (cfg!(feature = "ton"), "ton"),
+        ];
+        for (enabled, chain_id) in expected {
+            let needle = format!("\"chain_id\":\"{chain_id}\"");
+            assert_eq!(
+                json.contains(&needle),
+                enabled,
+                "feature mismatch for {chain_id}: {json}"
+            );
+        }
+        for (enabled, chain_id) in [
+            (cfg!(feature = "near"), "near"),
+            (cfg!(feature = "ton"), "ton"),
+        ] {
+            if enabled {
+                let start = json.find(&format!("\"chain_id\":\"{chain_id}\"")).unwrap();
+                let entry = &json[start..];
+                let end = entry.find('}').unwrap();
+                assert!(
+                    entry[..end].contains("\"private_key_export\":null"),
+                    "{chain_id}: {json}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn app_json_uses_json_null_for_missing_chain_and_escapes_strings() {
+        let descriptor = chain_app_api::AppDescriptor {
+            module_id: "test\"id".into(),
+            module_version: "1.0.0".into(),
+            api_version: chain_app_api::API_VERSION,
+            review_schema_version: 1,
+            storage_schema_version: 1,
+            chain: None,
+            protocol_profiles: Vec::new(),
+            account_profiles: Vec::new(),
+            requested_capabilities: CapabilitySet::default(),
+        };
+        let json = app_json(descriptor);
+        assert!(json.contains("\"module_id\":\"test\\\"id\""), "{json}");
+        assert!(
+            json.contains("\"public_key_format\":null,\"private_key_export\":null"),
+            "{json}"
+        );
     }
 }

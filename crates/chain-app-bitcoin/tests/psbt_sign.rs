@@ -387,6 +387,7 @@ fn setup() -> Fixture {
         "vault-a",
         Default::default(),
         Arc::new(CryptoKeys { seed: seed() }),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(NoStorage),
     );
     runtime
@@ -632,6 +633,7 @@ fn setup_taproot() -> Fixture {
         "vault-a",
         Default::default(),
         Arc::new(TaprootKeys { seed: seed() }),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(NoStorage),
     );
     runtime
@@ -803,6 +805,7 @@ fn sign_psbt_taproot_yields_a_bip340_signature() {
         0,
         &[chain_app_bitcoin::psbt::TxOut { value: 120_000, script_pubkey: spend_script.clone() }],
         0,
+        &open_ledger_crypto::NativeHostCrypto,
     )
     .unwrap();
     assert_eq!(ours, digest, "设备侧与测试侧的 BIP-341 摘要必须一致");

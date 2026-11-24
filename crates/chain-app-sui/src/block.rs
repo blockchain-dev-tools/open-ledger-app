@@ -11,7 +11,7 @@
 //! 官方客户端连 `GET_VERSION` 都走这条路径（参数是一个 1 字节的占位），
 //! 所以这里不是「大交易才用」的可选分块，而是唯一的命令入口。
 
-use open_ledger_crypto::sha256;
+use chain_app_api::HostCrypto;
 
 /// 主机 → 设备（APDU data 首字节）。
 pub const HOST_START: u8 = 0x00;
@@ -95,7 +95,7 @@ impl Request {
     }
 
     /// 处理 `GET_CHUNK_RESPONSE_*`；`data` 含指令字节。
-    pub fn receive(&mut self, data: &[u8]) -> Result<Progress, BlockError> {
+    pub fn receive(&mut self, data: &[u8], crypto: &dyn HostCrypto) -> Result<Progress, BlockError> {
         let Some(instruction) = data.first().copied() else {
             return Err(BlockError::BadLen);
         };
@@ -110,7 +110,7 @@ impl Request {
         if block.len() <= HASH_LEN || block.len() > HASH_LEN + CHUNK_SIZE {
             return Err(BlockError::BadLen);
         }
-        if sha256::hash(block) != requested {
+        if crypto.sha256(block) != requested {
             return Err(BlockError::Integrity);
         }
         let mut next = [0u8; HASH_LEN];
@@ -169,16 +169,22 @@ pub fn final_reply(payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_ledger_crypto::NativeHostCrypto;
+
+    fn crypto() -> NativeHostCrypto {
+        NativeHostCrypto
+    }
 
     /// 独立构造一条参数链（与官方客户端 `#sendChunks` 同一算法）。
     fn chain(param: &[u8]) -> (Vec<u8>, Vec<([u8; 32], Vec<u8>)>) {
+        let crypto = crypto();
         let mut blocks = Vec::new();
         let mut last = ZERO_HASH;
         for chunk in param.chunks(CHUNK_SIZE).collect::<Vec<_>>().into_iter().rev() {
             let mut block = Vec::with_capacity(HASH_LEN + chunk.len());
             block.extend_from_slice(&last);
             block.extend_from_slice(chunk);
-            last = sha256::hash(&block);
+            last = crypto.sha256(&block);
             blocks.push((last, block));
         }
         (last.to_vec(), blocks)
@@ -195,7 +201,10 @@ mod tests {
 
         let mut reply = vec![HOST_GET_CHUNK_SUCCESS];
         reply.extend_from_slice(&blocks[0].1);
-        assert_eq!(request.receive(&reply).unwrap(), Progress::Complete);
+        assert_eq!(
+            request.receive(&reply, &crypto()).unwrap(),
+            Progress::Complete
+        );
         assert_eq!(request.params(), &[param]);
     }
 
@@ -211,7 +220,7 @@ mod tests {
         for (index, (_, block)) in ordered.iter().enumerate() {
             let mut reply = vec![HOST_GET_CHUNK_SUCCESS];
             reply.extend_from_slice(block);
-            let progress = request.receive(&reply).unwrap();
+            let progress = request.receive(&reply, &crypto()).unwrap();
             if index + 1 == ordered.len() {
                 assert_eq!(progress, Progress::Complete);
             } else {
@@ -231,7 +240,7 @@ mod tests {
         reply.extend_from_slice(&blocks[0].1);
         let last = reply.len() - 1;
         reply[last] ^= 0xFF;
-        assert_eq!(request.receive(&reply), Err(BlockError::Integrity));
+        assert_eq!(request.receive(&reply, &crypto()), Err(BlockError::Integrity));
     }
 
     #[test]

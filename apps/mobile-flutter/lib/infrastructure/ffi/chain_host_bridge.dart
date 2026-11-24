@@ -25,6 +25,10 @@ typedef _HostResolveDart = Pointer<FfiResult> Function(Pointer<Void>, int, int);
 typedef _HostVoidC = Pointer<FfiResult> Function(Pointer<Void>);
 typedef _HostVoidDart = Pointer<FfiResult> Function(Pointer<Void>);
 
+/// `chain_host_list_apps` ignores its handle; the pointer is kept for symmetry.
+typedef _ListAppsC = Pointer<FfiResult> Function(Pointer<Void>);
+typedef _ListAppsDart = Pointer<FfiResult> Function(Pointer<Void>);
+
 typedef _DeriveAccountC = Pointer<FfiResult> Function(
     Pointer<Void>, Pointer<Utf8>, Uint32, Uint32);
 typedef _DeriveAccountDart = Pointer<FfiResult> Function(
@@ -58,6 +62,17 @@ class ChainHostBridge implements IChainHostService {
       // behaves exactly as before the migration.
       _available = false;
     }
+    // `chain_host_list_apps` is newer than the rest of the host: look it up
+    // only after the required host symbols (including `_freeResult`) succeeded,
+    // in its own try/catch so a missing symbol cannot disable the whole bridge.
+    if (_available) {
+      try {
+        _listApps = CryptoBridge.nativeLibrary
+            .lookupFunction<_ListAppsC, _ListAppsDart>('chain_host_list_apps');
+      } catch (_) {
+        _listApps = null;
+      }
+    }
   }
 
   late final _NewHostDart _newHost;
@@ -69,6 +84,7 @@ class ChainHostBridge implements IChainHostService {
   late final _HostStringDart _openAppBridge;
   late final _DeriveAccountDart _deriveAccountBridge;
   late final _FreeResultDart _freeResult;
+  _ListAppsDart? _listApps;
 
   bool _available = false;
   Pointer<Void>? _host;
@@ -80,6 +96,33 @@ class ChainHostBridge implements IChainHostService {
 
   @override
   bool get isAvailable => _available;
+
+  /// Chains compiled into the native host, with their objective metadata.
+  ///
+  /// Returns an empty list when the host or symbol is missing (older native
+  /// build) or the host failed: callers must keep their existing static chain list.
+  List<Map<String, dynamic>> listApps() {
+    final lookup = _listApps;
+    if (!_available || lookup == null) return const [];
+    final json = _invoke(() => lookup(nullptr));
+    if (json == null || json.isEmpty) return const [];
+    return parseAppsList(json);
+  }
+
+  /// Parses the JSON payload returned by `chain_host_list_apps`.
+  ///
+  /// Exposed so the mapping can be unit-tested without loading native code.
+  static List<Map<String, dynamic>> parseAppsList(String json) {
+    try {
+      final map = jsonDecode(json);
+      if (map is! Map<String, dynamic>) return const [];
+      final apps = map['apps'];
+      if (apps is! List) return const [];
+      return apps.whereType<Map<String, dynamic>>().toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
 
   @override
   void setSeed(String? seedHex) {

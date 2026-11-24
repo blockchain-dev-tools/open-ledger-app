@@ -6,7 +6,7 @@
 //! 覆盖范围（M2）：默认单密钥钱包 —— `pkh(@0/**)` / `sh(wpkh(@0/**))` /
 //! `wpkh(@0/**)` / `tr(@0/**)`，sighash 只接受 `DEFAULT` / `ALL`。
 
-use open_ledger_crypto::{hash160, secp256k1, sha256, sha256d};
+use chain_app_api::HostCrypto;
 
 use crate::AddressType;
 
@@ -125,19 +125,19 @@ pub fn write_varint(out: &mut Vec<u8>, value: u64) {
 
 // ── Merkle（官方 `merkle.md`：左完全树） ─────────────────────────────────
 
-pub fn element_hash(element: &[u8]) -> [u8; 32] {
+pub fn element_hash(element: &[u8], crypto: &dyn HostCrypto) -> [u8; 32] {
     let mut buffer = Vec::with_capacity(1 + element.len());
     buffer.push(0x00);
     buffer.extend_from_slice(element);
-    sha256::hash(&buffer)
+    crypto.sha256(&buffer)
 }
 
-fn combine(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn combine(left: &[u8; 32], right: &[u8; 32], crypto: &dyn HostCrypto) -> [u8; 32] {
     let mut buffer = [0u8; 65];
     buffer[0] = 0x01;
     buffer[1..33].copy_from_slice(left);
     buffer[33..].copy_from_slice(right);
-    sha256::hash(&buffer)
+    crypto.sha256(&buffer)
 }
 
 fn largest_power_of_two_less_than(n: u64) -> u64 {
@@ -158,6 +158,7 @@ pub fn verify_leaf(
     index: u64,
     leaf: &[u8; 32],
     proof: &[[u8; 32]],
+    crypto: &dyn HostCrypto,
 ) -> bool {
     if size == 0 || index >= size {
         return false;
@@ -184,9 +185,9 @@ pub fn verify_leaf(
     for (level, goes_left) in directions.iter().enumerate().rev() {
         let sibling = &proof[proof.len() - 1 - level];
         node = if *goes_left {
-            combine(&node, sibling)
+            combine(&node, sibling, crypto)
         } else {
-            combine(sibling, &node)
+            combine(sibling, &node, crypto)
         };
     }
     node == *root
@@ -262,7 +263,11 @@ pub fn parse_key_origin(key_info: &[u8]) -> Option<(u32, [u32; 3])> {
 // ── 脚本 ────────────────────────────────────────────────────────────────
 
 /// 由压缩公钥得到该地址类型的 `scriptPubKey`。
-pub(crate) fn script_pubkey(address_type: AddressType, compressed: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn script_pubkey(
+    address_type: AddressType,
+    compressed: &[u8],
+    crypto: &dyn HostCrypto,
+) -> Option<Vec<u8>> {
     if compressed.len() != 33 {
         return None;
     }
@@ -270,28 +275,30 @@ pub(crate) fn script_pubkey(address_type: AddressType, compressed: &[u8]) -> Opt
         AddressType::Legacy => {
             let mut script = Vec::with_capacity(25);
             script.extend_from_slice(&[0x76, 0xA9, 0x14]);
-            script.extend_from_slice(&hash160::hash(compressed));
+            script.extend_from_slice(&crypto.hash160(compressed));
             script.extend_from_slice(&[0x88, 0xAC]);
             script
         }
         AddressType::NestedSegwit => {
             let mut inner = Vec::with_capacity(22);
             inner.extend_from_slice(&[0x00, 0x14]);
-            inner.extend_from_slice(&hash160::hash(compressed));
+            inner.extend_from_slice(&crypto.hash160(compressed));
             let mut script = Vec::with_capacity(23);
             script.extend_from_slice(&[0xA9, 0x14]);
-            script.extend_from_slice(&hash160::hash(&inner));
+            script.extend_from_slice(&crypto.hash160(&inner));
             script.push(0x87);
             script
         }
         AddressType::NativeSegwit => {
             let mut script = Vec::with_capacity(22);
             script.extend_from_slice(&[0x00, 0x14]);
-            script.extend_from_slice(&hash160::hash(compressed));
+            script.extend_from_slice(&crypto.hash160(compressed));
             script
         }
         AddressType::Taproot => {
-            let output_key = secp256k1::taproot_output_key(&compressed[1..]).ok()?;
+            let mut x_only = [0u8; 32];
+            x_only.copy_from_slice(&compressed[1..]);
+            let output_key = crypto.taproot_output_key(&x_only).ok()?;
             let mut script = Vec::with_capacity(34);
             script.extend_from_slice(&[0x51, 0x20]);
             script.extend_from_slice(&output_key);
@@ -303,10 +310,10 @@ pub(crate) fn script_pubkey(address_type: AddressType, compressed: &[u8]) -> Opt
 /// BIP-143 的 scriptCode（P2WPKH，嵌套 SegWit 相同）。
 ///
 /// 返回 25 字节脚本本体；长度前缀由 [`bip143_sighash`] 追加。
-pub fn script_code_p2wpkh(compressed: &[u8]) -> Vec<u8> {
+pub fn script_code_p2wpkh(compressed: &[u8], crypto: &dyn HostCrypto) -> Vec<u8> {
     let mut script = Vec::with_capacity(25);
     script.extend_from_slice(&[0x76, 0xA9, 0x14]);
-    script.extend_from_slice(&hash160::hash(compressed));
+    script.extend_from_slice(&crypto.hash160(compressed));
     script.extend_from_slice(&[0x88, 0xAC]);
     script
 }
@@ -401,9 +408,9 @@ impl Tx {
     }
 
     /// 交易 ID（内部字节序），用于校验 `non_witness_utxo`。
-    pub fn txid(&self) -> [u8; 32] {
+    pub fn txid(&self, crypto: &dyn HostCrypto) -> [u8; 32] {
         let empty = vec![Vec::new(); self.inputs.len()];
-        sha256d::hash(&self.serialize_with(&empty))
+        crypto.sha256d(&self.serialize_with(&empty))
     }
 
     /// 序列化（不含 witness）；`script_sigs` 替换输入的 scriptSig。
@@ -442,7 +449,13 @@ pub fn tx_for_signing(tx: &Tx) -> Tx {
 
 /// 传统 P2PKH：把第 `index` 个输入的 scriptSig 换成 scriptCode，追加 4 字节
 /// little-endian sighash type，再做 double-SHA256。
-pub fn legacy_sighash(tx: &Tx, index: usize, script_code: &[u8], sighash_type: u32) -> Option<[u8; 32]> {
+pub fn legacy_sighash(
+    tx: &Tx,
+    index: usize,
+    script_code: &[u8],
+    sighash_type: u32,
+    crypto: &dyn HostCrypto,
+) -> Option<[u8; 32]> {
     if index >= tx.inputs.len() {
         return None;
     }
@@ -450,7 +463,7 @@ pub fn legacy_sighash(tx: &Tx, index: usize, script_code: &[u8], sighash_type: u
     script_sigs[index] = script_code.to_vec();
     let mut body = tx_for_signing(tx).serialize_with(&script_sigs);
     body.extend_from_slice(&sighash_type.to_le_bytes());
-    Some(sha256d::hash(&body))
+    Some(crypto.sha256d(&body))
 }
 
 fn outpoint_bytes(input: &TxIn) -> [u8; 36] {
@@ -475,6 +488,7 @@ pub fn bip143_sighash(
     script_code: &[u8],
     amount: u64,
     sighash_type: u32,
+    crypto: &dyn HostCrypto,
 ) -> Option<[u8; 32]> {
     if index >= tx.inputs.len() {
         return None;
@@ -492,17 +506,17 @@ pub fn bip143_sighash(
     let input = &tx.inputs[index];
     let mut preimage = Vec::with_capacity(156 + script_code.len());
     preimage.extend_from_slice(&tx.version.to_le_bytes());
-    preimage.extend_from_slice(&sha256d::hash(&prevouts));
-    preimage.extend_from_slice(&sha256d::hash(&sequences));
+    preimage.extend_from_slice(&crypto.sha256d(&prevouts));
+    preimage.extend_from_slice(&crypto.sha256d(&sequences));
     preimage.extend_from_slice(&outpoint_bytes(input));
     write_varint(&mut preimage, script_code.len() as u64);
     preimage.extend_from_slice(script_code);
     preimage.extend_from_slice(&amount.to_le_bytes());
     preimage.extend_from_slice(&input.sequence.to_le_bytes());
-    preimage.extend_from_slice(&sha256d::hash(&outputs));
+    preimage.extend_from_slice(&crypto.sha256d(&outputs));
     preimage.extend_from_slice(&tx.lock_time.to_le_bytes());
     preimage.extend_from_slice(&sighash_type.to_le_bytes());
-    Some(sha256d::hash(&preimage))
+    Some(crypto.sha256d(&preimage))
 }
 
 /// BIP-341 key-path，只支持 `DEFAULT` / `ALL`（不带 ANYONECANPAY）。
@@ -514,6 +528,7 @@ pub fn bip341_sighash(
     index: usize,
     prevouts: &[TxOut],
     hash_type: u8,
+    crypto: &dyn HostCrypto,
 ) -> Option<[u8; 32]> {
     if index >= tx.inputs.len() || prevouts.len() != tx.inputs.len() {
         return None;
@@ -541,14 +556,14 @@ pub fn bip341_sighash(
     body.push(hash_type);
     body.extend_from_slice(&tx.version.to_le_bytes());
     body.extend_from_slice(&tx.lock_time.to_le_bytes());
-    body.extend_from_slice(&sha256::hash(&prevout_bytes));
-    body.extend_from_slice(&sha256::hash(&amounts));
-    body.extend_from_slice(&sha256::hash(&scripts));
-    body.extend_from_slice(&sha256::hash(&sequences));
-    body.extend_from_slice(&sha256::hash(&outputs));
+    body.extend_from_slice(&crypto.sha256(&prevout_bytes));
+    body.extend_from_slice(&crypto.sha256(&amounts));
+    body.extend_from_slice(&crypto.sha256(&scripts));
+    body.extend_from_slice(&crypto.sha256(&sequences));
+    body.extend_from_slice(&crypto.sha256(&outputs));
     body.push(0x00); // spend_type：无 annex、key-path
     body.extend_from_slice(&(index as u32).to_le_bytes());
-    Some(secp256k1::tagged_hash("TapSighash", &[&[0x00], &body]))
+    Some(crypto.tagged_sha256("TapSighash", &[&[0x00], &body]))
 }
 
 // ── DER ─────────────────────────────────────────────────────────────────
@@ -590,11 +605,19 @@ pub fn der_encode(compact: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_ledger_crypto::NativeHostCrypto;
+
+    fn crypto() -> NativeHostCrypto {
+        NativeHostCrypto
+    }
 
     /// 官方 `merkle.md` 的构造规则：叶子 `sha256(0x00‖el)`，内部
     /// `sha256(0x01‖l‖r)`，左子树取 `< n` 的最大 2 的幂。
     fn build_tree(elements: &[&[u8]]) -> (u64, Vec<[u8; 32]>) {
-        let leaves: Vec<[u8; 32]> = elements.iter().map(|el| element_hash(el)).collect();
+        let leaves: Vec<[u8; 32]> = elements
+            .iter()
+            .map(|el| element_hash(el, &crypto()))
+            .collect();
         (leaves.len() as u64, leaves)
     }
 
@@ -606,6 +629,7 @@ mod tests {
         combine(
             &root_of(leaves, begin, left),
             &root_of(leaves, begin + left, size - left),
+            &crypto(),
         )
     }
 
@@ -637,13 +661,20 @@ mod tests {
             for index in 0..count {
                 let proof = proof_of(&leaves, 0, count, index);
                 assert!(
-                    verify_leaf(&root, size, index as u64, &leaves[index], &proof),
+                    verify_leaf(&root, size, index as u64, &leaves[index], &proof, &crypto()),
                     "count={count} index={index}"
                 );
                 // 篡改任何一片叶子都必须失败
                 let mut wrong = leaves[index];
                 wrong[0] ^= 0x01;
-                assert!(!verify_leaf(&root, size, index as u64, &wrong, &proof));
+                assert!(!verify_leaf(
+                    &root,
+                    size,
+                    index as u64,
+                    &wrong,
+                    &proof,
+                    &crypto()
+                ));
             }
         }
     }
@@ -662,14 +693,14 @@ mod tests {
         let template = b"wpkh(@0/**)";
         let mut policy = vec![0x02, 0x00];
         write_varint(&mut policy, template.len() as u64);
-        policy.extend_from_slice(&sha256::hash(template));
+        policy.extend_from_slice(&crypto().sha256(template));
         write_varint(&mut policy, 1);
         policy.extend_from_slice(&[0xAB; 32]);
 
         let header = parse_policy_header(&policy).unwrap();
         assert_eq!(header.name_len, 0);
         assert_eq!(header.template_len, template.len() as u64);
-        assert_eq!(header.template_hash, sha256::hash(template));
+        assert_eq!(header.template_hash, crypto().sha256(template));
         assert_eq!(header.key_count, 1);
         assert_eq!(header.keys_root, [0xAB; 32]);
     }
@@ -691,11 +722,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            hex::encode(script_pubkey(AddressType::NativeSegwit, &pubkey).unwrap()),
+            hex::encode(script_pubkey(AddressType::NativeSegwit, &pubkey, &crypto()).unwrap()),
             "0014751e76e8199196d454941c45d1b3a323f1433bd6"
         );
         assert_eq!(
-            hex::encode(script_pubkey(AddressType::Legacy, &pubkey).unwrap()),
+            hex::encode(script_pubkey(AddressType::Legacy, &pubkey, &crypto()).unwrap()),
             "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac"
         );
         // BIP-86 官方向量：内部键 x-only cc8a4bc6… → 输出键 a60869f0…
@@ -705,7 +736,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            hex::encode(script_pubkey(AddressType::Taproot, &pubkey).unwrap()),
+            hex::encode(script_pubkey(AddressType::Taproot, &pubkey, &crypto()).unwrap()),
             "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
         );
     }
@@ -735,7 +766,7 @@ mod tests {
         .unwrap();
         let tx = Tx::parse(&unsigned).unwrap();
         let script_code = hex::decode("76a9141d0f172a0ecb48aee1be1f2687d2963ae33f71a188ac").unwrap();
-        let sighash = bip143_sighash(&tx, 1, &script_code, 600000000, 1).unwrap();
+        let sighash = bip143_sighash(&tx, 1, &script_code, 600000000, 1, &crypto()).unwrap();
         assert_eq!(
             hex::encode(sighash),
             "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670"
@@ -764,14 +795,14 @@ mod tests {
             value: 100_000,
             script_pubkey: vec![0x51, 0x20, 0x44, 0x55],
         };
-        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], SIGHASH_DEFAULT).is_some());
-        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], SIGHASH_ALL).is_some());
+        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], SIGHASH_DEFAULT, &crypto()).is_some());
+        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], SIGHASH_ALL, &crypto()).is_some());
         // SINGLE / ANYONECANPAY 不在本期
-        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], 0x03).is_none());
-        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], 0x81).is_none());
+        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], 0x03, &crypto()).is_none());
+        assert!(bip341_sighash(&tx, 0, &[prevout.clone()], 0x81, &crypto()).is_none());
         // 缺 prevout 或越界输入
-        assert!(bip341_sighash(&tx, 0, &[], SIGHASH_DEFAULT).is_none());
-        assert!(bip341_sighash(&tx, 3, &[prevout], SIGHASH_DEFAULT).is_none());
+        assert!(bip341_sighash(&tx, 0, &[], SIGHASH_DEFAULT, &crypto()).is_none());
+        assert!(bip341_sighash(&tx, 3, &[prevout], SIGHASH_DEFAULT, &crypto()).is_none());
     }
 
     #[test]
@@ -798,6 +829,7 @@ mod tests {
                 script_pubkey: script.clone(),
             }],
             SIGHASH_DEFAULT,
+            &crypto(),
         )
         .unwrap();
         let second = bip341_sighash(
@@ -808,6 +840,7 @@ mod tests {
                 script_pubkey: script,
             }],
             SIGHASH_DEFAULT,
+            &crypto(),
         )
         .unwrap();
         assert_ne!(first, second);

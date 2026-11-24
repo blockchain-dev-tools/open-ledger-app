@@ -6,6 +6,7 @@
 //! - 模块不接收 seed / 私钥，签名必须经过宿主冻结审批。
 
 pub mod app;
+pub mod crypto;
 pub mod error;
 pub mod event;
 pub mod host;
@@ -15,6 +16,7 @@ pub mod sign;
 pub mod wire;
 
 pub use app::{ChainApp, ModuleFactory, SessionConfig};
+pub use crypto::HostCrypto;
 pub use error::{AppError, HostError};
 pub use event::{
     CancelReason, DeliveryAck, Effect, Event, ExchangeId, FinishStatus, LocalCommand,
@@ -23,8 +25,8 @@ pub use event::{
 };
 pub use host::{KeyService, ServiceCall, ServiceKind, SignAuthorization, StorageScope, StorageService};
 pub use manifest::{
-    AccountProfile, AppDescriptor, CapabilitySet, DerivationRule, ProtocolProfile, Wire,
-    API_VERSION, HARDENED,
+    AccountProfile, AppDescriptor, CapabilitySet, ChainMetadata, DerivationRule,
+    PrivateKeyExportFormat, ProtocolProfile, PublicKeyFormat, Wire, API_VERSION, HARDENED,
 };
 pub use review::{
     FeeKind, Field, FieldValue, NetworkId, OperationKind, ParseStatus, ReviewAction,

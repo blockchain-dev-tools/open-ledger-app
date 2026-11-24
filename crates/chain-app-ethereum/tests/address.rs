@@ -108,6 +108,7 @@ fn setup() -> Fixture {
         "vault-a",
         Default::default(),
         keys.clone(),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(NoStorage),
     );
     runtime
@@ -276,6 +277,7 @@ fn no_seed_reaches_the_module() {
         "vault-a",
         Default::default(),
         keys.clone(),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(NoStorage),
     );
     let mut strict = policy();

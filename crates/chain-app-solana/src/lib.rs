@@ -13,12 +13,11 @@
 
 use chain_app_api::{
     AppDescriptor, AccountProfile, AppError, ChainApp, Curve, DerivationRule, DerivationScheme,
-    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput, NetworkId, OperationKind,
-    ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewOutcome, ReviewRequest,
-    ReviewSection, ServiceResult, SessionConfig, SignOperation, SignPlan, SignScheme, Wire,
-    API_VERSION,
+    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto, KeyOutput, NetworkId,
+    OperationKind, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewOutcome,
+    ReviewRequest, ReviewSection, ServiceResult, SessionConfig, SignOperation, SignPlan, SignScheme,
+    Wire, API_VERSION,
 };
-use open_ledger_crypto::base58;
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -99,7 +98,7 @@ struct Summary {
 }
 
 impl Summary {
-    fn parse(message: &[u8]) -> Self {
+    fn parse(message: &[u8], crypto: &dyn HostCrypto) -> Self {
         let mut summary = Summary {
             version: "legacy".into(),
             ..Default::default()
@@ -133,7 +132,7 @@ impl Summary {
             return summary;
         };
         pos += n;
-        summary.fee_payer = Some(base58::encode(keys[0]));
+        summary.fee_payer = Some(crypto.base58_encode(keys[0]));
 
         for _ in 0..ix_count {
             let Some(program_idx) = msg.get(pos).copied() else {
@@ -163,7 +162,7 @@ impl Summary {
 
             if summary.program_id.is_none() {
                 if let Some(key) = keys.get(program_idx as usize) {
-                    summary.program_id = Some(base58::encode(key));
+                    summary.program_id = Some(crypto.base58_encode(key));
                     // System Program（32 × 0x00）的 Transfer 指令：
                     // data = [u32 LE 判别式 = 2][u64 LE lamports]。
                     if key.iter().all(|b| *b == 0)
@@ -172,7 +171,7 @@ impl Summary {
                     {
                         if let Some(to_idx) = ix_accounts.get(1) {
                             if let Some(to_key) = keys.get(*to_idx as usize) {
-                                summary.to = Some(base58::encode(to_key));
+                                summary.to = Some(crypto.base58_encode(to_key));
                             }
                         }
                         let mut buf = [0u8; 8];
@@ -451,13 +450,17 @@ impl SolanaModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         // 本机账户派生：结果直接回给 UI，不涉及 APDU。
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
                 ServiceResult::PublicKey(key) if key.bytes.len() == 32 => {
-                    let address = base58::encode(&key.bytes);
+                    let address = crypto.base58_encode(&key.bytes);
                     format!(
                         "{{\"address\":\"{address}\",\"public_key\":\"{}\"}}",
                         hex::encode(&key.bytes)
@@ -495,7 +498,7 @@ impl SolanaModule {
                 chain_app_api::OperationState::Final,
             ));
         }
-        let address = base58::encode(&key.bytes);
+        let address = crypto.base58_encode(&key.bytes);
 
         let (exchange_id, path, message, confirm) = {
             let pending = self
@@ -559,7 +562,7 @@ impl SolanaModule {
             });
         };
 
-        let summary = Summary::parse(&message);
+        let summary = Summary::parse(&message, crypto);
         let mut fields = vec![
             Field {
                 label_key: "review.field.address".into(),
@@ -694,14 +697,18 @@ impl ChainApp for SolanaModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
             } => self.handle_apdu(exchange_id, &payload),
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
             Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
             Event::Delivered { .. } => match self.stage {
                 // 分块签名中：等下一帧，不结束会话。
@@ -790,6 +797,13 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "solana".into(),
+            native_ticker: "SOL".into(),
+            icon_key: "sol".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Ed25519_32,
+            private_key_export: Some(chain_app_api::PrivateKeyExportFormat::SolanaKeypairBase58),
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "Solana".into(),
             version: "1.7.0".into(),
@@ -806,6 +820,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "Solana".into(),
             account_type: "ed25519".into(),
             default_path: "m/44'/501'/0'/0'".into(),
+            account_segment_index: 3,
+            account_segment_hardened: true,
             derivation_scheme: DerivationScheme::Slip10Ed25519,
             curve: Curve::Ed25519,
         }],

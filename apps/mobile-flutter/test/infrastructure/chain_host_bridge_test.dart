@@ -173,4 +173,38 @@ void main() {
       expect(ChainHostBridge.parseReply('not json'), isNull);
     });
   });
+
+  group('listApps replies', () {
+    test('parses schema_version 1 apps including null private_key_export', () {
+      const json = '{"schema_version":1,"apps":['
+          '{"module_id":"openledger.ethereum","module_version":"0.1.0",'
+          '"chain_id":"ethereum","native_ticker":"ETH","icon_key":"eth",'
+          '"public_key_format":"secp256k1_uncompressed_65",'
+          '"private_key_export":"hex_0x_prefix"},'
+          '{"module_id":"openledger.near","module_version":"2.0.0",'
+          '"chain_id":"near","native_ticker":"NEAR","icon_key":"near",'
+          '"public_key_format":"ed25519_32","private_key_export":null}'
+          ']}';
+
+      final apps = ChainHostBridge.parseAppsList(json);
+      expect(apps, hasLength(2));
+      expect(apps[0]['chain_id'], 'ethereum');
+      expect(apps[0]['private_key_export'], 'hex_0x_prefix');
+      expect(apps[1]['chain_id'], 'near');
+      expect(apps[1]['private_key_export'], isNull);
+    });
+
+    test('returns an empty list on malformed or unexpected payloads', () {
+      expect(ChainHostBridge.parseAppsList('not json'), isEmpty);
+      expect(ChainHostBridge.parseAppsList('{"schema_version":1}'), isEmpty);
+      expect(
+          ChainHostBridge.parseAppsList('{"schema_version":1,"apps":"bad"}'),
+          isEmpty);
+    });
+
+    test('degrades to an empty list when the native library is unavailable',
+        () {
+      expect(ChainHostBridge().listApps(), isEmpty);
+    });
+  });
 }

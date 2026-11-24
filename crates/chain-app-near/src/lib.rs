@@ -14,12 +14,11 @@
 
 use chain_app_api::{
     AccountProfile, AppDescriptor, AppError, ChainApp, Curve, DerivationRule, DerivationScheme,
-    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, KeyOutput, NetworkId,
+    Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto, KeyOutput, NetworkId,
     OperationKind, ParseStatus, PublicKeyRequest, ReviewAction, ReviewDocument, ReviewOutcome,
     ReviewRequest, ReviewSection, ServiceResult, SessionConfig, SignOperation, SignPlan,
     SignScheme, Wire, API_VERSION,
 };
-use open_ledger_crypto::sha256;
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
@@ -350,7 +349,11 @@ impl NearModule {
         }
     }
 
-    fn handle_service_result(&mut self, result: ServiceResult) -> Result<Effect, AppError> {
+    fn handle_service_result(
+        &mut self,
+        result: ServiceResult,
+        crypto: &dyn HostCrypto,
+    ) -> Result<Effect, AppError> {
         if let Some(request_id) = self.local.take() {
             self.stage = Stage::Idle;
             let payload = match result {
@@ -428,7 +431,7 @@ impl NearModule {
             return Ok(self.emit(exchange_id, status(sw::PUBLIC_KEY_MISMATCH)));
         }
 
-        let digest = sha256::hash(&tx);
+        let digest = crypto.sha256(&tx);
         let operation = SignOperation {
             operation_id: 1,
             derivation_scheme: DerivationScheme::Slip10Ed25519,
@@ -487,14 +490,18 @@ impl ChainApp for NearModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
                 payload,
                 ..
             } => self.handle_apdu(exchange_id, &payload),
-            Event::ServiceResult { result, .. } => self.handle_service_result(result),
+            Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
             Event::ReviewResult { outcome, .. } => self.handle_review(outcome),
             Event::Delivered { .. } => {
                 // 分块签名还在收集：确认这一帧后继续等下一帧。
@@ -633,6 +640,14 @@ pub fn descriptor() -> AppDescriptor {
         api_version: API_VERSION,
         review_schema_version: 1,
         storage_schema_version: 1,
+        chain: Some(chain_app_api::ChainMetadata {
+            chain_id: "near".into(),
+            native_ticker: "NEAR".into(),
+            icon_key: "near".into(),
+            public_key_format: chain_app_api::PublicKeyFormat::Ed25519_32,
+            // ADR-011 尚未定义 NEAR 的目标钱包导入格式；先明确不支持导出。
+            private_key_export: None,
+        }),
         protocol_profiles: vec![chain_app_api::ProtocolProfile {
             name: "NEAR".into(),
             version: "2.0.0".into(),
@@ -654,6 +669,8 @@ pub fn descriptor() -> AppDescriptor {
             network: "NEAR".into(),
             account_type: "ed25519".into(),
             default_path: "m/44'/397'/0'/0'/1'".into(),
+            account_segment_index: 3,
+            account_segment_hardened: true,
             derivation_scheme: DerivationScheme::Slip10Ed25519,
             curve: Curve::Ed25519,
         }],

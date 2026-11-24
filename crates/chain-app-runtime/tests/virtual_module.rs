@@ -103,6 +103,7 @@ impl VirtualModule {
             api_version: API_VERSION,
             review_schema_version: 1,
             storage_schema_version: 1,
+            chain: None,
             protocol_profiles: vec![ProtocolProfile {
                 name: "Virtual".into(),
                 version: "1.0".into(),
@@ -115,6 +116,8 @@ impl VirtualModule {
                 network: "virtual".into(),
                 account_type: "default".into(),
                 default_path: "m/44'/60'/0'/0/0".into(),
+                account_segment_index: 5,
+                account_segment_hardened: false,
                 derivation_scheme: DerivationScheme::Bip32Secp256k1,
                 curve: Curve::Secp256k1,
             }],
@@ -193,7 +196,11 @@ impl ChainApp for VirtualModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        _crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
@@ -428,6 +435,7 @@ fn setup() -> (Runtime, Arc<RecordingKeys>, SessionId) {
         "vault-a",
         Default::default(),
         keys.clone(),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(MemoryStorage::default()),
     );
     runtime
@@ -615,6 +623,7 @@ fn storage_is_namespaced_per_module_and_vault() {
         "vault-a",
         Default::default(),
         keys,
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(MemoryStorage::default()),
     );
     for id in ["openledger.alpha", "openledger.beta"] {
@@ -759,6 +768,7 @@ fn switch_vault_drops_sessions_and_approvals() {
         "vault-a",
         Default::default(),
         keys.clone(),
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
         Box::new(MemoryStorage::default()),
     );
     runtime

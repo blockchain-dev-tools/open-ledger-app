@@ -7,3 +7,8 @@ edition.workspace = true
 chain-app-api = { path = "../chain-app-api" }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# 测试专用：为虚拟模块提供真实的 `HostCrypto` 实现。生产代码不依赖密码学库
+# （见 D-022 §2.1）。
+open-ledger-crypto = { path = "../open-ledger-crypto", features = ["host-crypto"] }

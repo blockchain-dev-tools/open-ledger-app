@@ -1,5 +1,6 @@
 //! 模块实现契约。
 
+use crate::crypto::HostCrypto;
 use crate::error::AppError;
 use crate::event::{CancelReason, Event, Effect, SessionId};
 use crate::manifest::{AppDescriptor, CapabilitySet};
@@ -18,7 +19,7 @@ pub struct SessionConfig {
 /// 一条链的实现。宿主只通过 `step` 推进它，从不跨越 FFI 暴露内部内存。
 pub trait ChainApp: Send {
     fn open(&mut self, config: SessionConfig) -> Result<(), AppError>;
-    fn step(&mut self, event: Event) -> Result<Effect, AppError>;
+    fn step(&mut self, event: Event, crypto: &dyn HostCrypto) -> Result<Effect, AppError>;
     fn close(&mut self, reason: CancelReason);
 }
 

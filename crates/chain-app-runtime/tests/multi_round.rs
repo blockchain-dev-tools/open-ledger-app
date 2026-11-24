@@ -106,7 +106,11 @@ impl ChainApp for MultiRoundModule {
         Ok(())
     }
 
-    fn step(&mut self, event: Event) -> Result<Effect, AppError> {
+    fn step(
+        &mut self,
+        event: Event,
+        _crypto: &dyn chain_app_api::HostCrypto,
+    ) -> Result<Effect, AppError> {
         match event {
             Event::Wire {
                 exchange_id,
@@ -226,6 +230,7 @@ impl ModuleFactory for MultiRoundFactory {
             api_version: API_VERSION,
             review_schema_version: 1,
             storage_schema_version: 1,
+            chain: None,
             protocol_profiles: vec![ProtocolProfile {
                 name: "test".into(),
                 version: "1".into(),
@@ -238,6 +243,8 @@ impl ModuleFactory for MultiRoundFactory {
                 network: "Test".into(),
                 account_type: "default".into(),
                 default_path: "m/0'/0'/0'/0/0".into(),
+                account_segment_index: 5,
+                account_segment_hardened: false,
                 derivation_scheme: DerivationScheme::Bip32Secp256k1,
                 curve: Curve::Secp256k1,
             }],
@@ -271,7 +278,7 @@ struct Fixture {
 
 fn setup() -> Fixture {
     let keys = Arc::new(CountingKeys::new());
-    let mut runtime = Runtime::new("vault", Budget::default(), keys.clone(), Box::new(NoStorage));
+    let mut runtime = Runtime::new("vault", Budget::default(), keys.clone(), Arc::new(open_ledger_crypto::NativeHostCrypto), Box::new(NoStorage));
     runtime
         .register_module(
             Arc::new(MultiRoundFactory),
