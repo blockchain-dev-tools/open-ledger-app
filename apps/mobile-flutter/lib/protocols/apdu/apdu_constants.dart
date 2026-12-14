@@ -157,11 +157,19 @@ class Ins {
 
   // ── EIP-712 typed-data signing (CLA 0xe0) ──────────────────────────────
 
-  /// Sign EIP-712 typed data (official `SIGN_EIP_712_MESSAGE`). Only the V0
-  /// single-step form is implemented: P1=0x00, P2=0x00, data =
-  /// `[path][domain_hash(32)][struct_hash(32)]`. P2=0x01 (V1 streaming) is
-  /// reserved and refused with 0x6A86.
+  /// Sign EIP-712 typed data (official `SIGN_EIP_712_MESSAGE`). Supports both
+  /// V0 (`P2=0x00`: `[path][domain_hash(32)][struct_hash(32)]`) and V1
+  /// (`P2=0x01`: `[path]` after streaming `0x1A` / `0x1C` / `0x1E`).
   static const int ethSignEip712 = 0x0C;
+
+  /// EIP-712 V1 struct definition (`E0 1A`, official `app-ethereum`).
+  static const int ethEip712StructDef = 0x1A;
+
+  /// EIP-712 V1 struct implementation (`E0 1C`, official `app-ethereum`).
+  static const int ethEip712StructImpl = 0x1C;
+
+  /// EIP-712 V1 display filtering (`E0 1E`, official `app-ethereum`).
+  static const int ethEip712Filtering = 0x1E;
 
   // ── Bitcoin instructions (CLA 0xe1 / 0xf8) ─────────────────────────────
 

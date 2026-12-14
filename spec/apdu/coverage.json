@@ -77,18 +77,23 @@
     {
       "app": "ethereum",
       "ins": "0x1a",
-      "state": "missing"
+      "dart": "ethEip712StructDef",
+      "state": "aligned",
+      "note": "official EIP712_STRUCT_DEF (V1 streaming struct definitions)"
     },
     {
       "app": "ethereum",
       "ins": "0x1c",
-      "state": "missing"
+      "dart": "ethEip712StructImpl",
+      "state": "aligned",
+      "note": "official EIP712_STRUCT_IMPL (V1 streaming struct values)"
     },
     {
       "app": "ethereum",
       "ins": "0x1e",
-      "state": "missing",
-      "note": "official 0x1E = EIP712_FILTERING (V1 streaming; not implemented)"
+      "dart": "ethEip712Filtering",
+      "state": "aligned",
+      "note": "official EIP712_FILTERING (V1 streaming; accepted as no-op while device clear-signs)"
     },
     {
       "app": "ethereum",

@@ -436,14 +436,20 @@ fn eip712_v0_signs_the_typed_data_digest() {
 }
 
 #[test]
-fn eip712_v1_streaming_is_refused() {
+fn eip712_unknown_p2_and_unstreamed_v1_are_refused() {
     let mut fixture = setup();
     assert_eq!(
         expect_emit(submit(
             &mut fixture,
-            eip712_block(0x01, [0u8; 32], [0u8; 32])
+            eip712_block(0x02, [0u8; 32], [0u8; 32])
         )),
         vec![0x6A, 0x86]
+    );
+    // V1 (P2=0x01) without prior E0 1A / E0 1C stream must be rejected with 6A80.
+    let mut fixture = setup();
+    assert_eq!(
+        expect_emit(submit(&mut fixture, apdu(0x0C, 0x00, 0x01, &path_bytes()))),
+        vec![0x6A, 0x80]
     );
 }
 
