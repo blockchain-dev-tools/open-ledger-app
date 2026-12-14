@@ -11,6 +11,8 @@ library;
 
 import 'dart:typed_data';
 
+import 'review_document.dart';
+
 
 /// An APDU command sent from the client (BLE central) to the wallet.
 class ApduCommand {
@@ -198,12 +200,13 @@ class PendingSignRequest {
   final String payloadHex;
 
   /// Parsed transaction data from Rust SDK (JSON-decoded map).
-  /// Keys depend on [chain]:
-  /// - ethereum: to, value, gas, gasPrice, nonce, data
-  /// - personal_msg: message, messageHex
-  /// - eip712: domainHash, structHash
-  /// - others: hex, size
+  /// For chain-host reviews this carries the structured `review_document`
+  /// envelope; legacy fixtures/history may carry per-type maps.
   final Map<String, dynamic>? parsedData;
+
+  /// Typed structured [ReviewDocument] from the Rust chain module, when
+  /// available. Rendered directly by `TxDetailsCard` without text flattening.
+  final ReviewDocument? reviewDocument;
 
   /// When this request was created (for timeout calculation).
   final DateTime createdAt;
@@ -223,6 +226,7 @@ class PendingSignRequest {
     required this.signingAddress,
     required this.payloadHex,
     this.parsedData,
+    this.reviewDocument,
     this.seedHex,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();

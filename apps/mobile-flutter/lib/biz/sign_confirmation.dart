@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../core/interfaces/crypto_service.dart';
 import '../core/interfaces/history_repository.dart';
 import '../core/models/apdu_message.dart';
+import '../core/models/review_document.dart';
 import '../core/models/signature_record.dart';
 import '../protocols/apdu/apdu_constants.dart';
 
@@ -87,6 +88,14 @@ class SignConfirmation {
   /// local state but writes nothing.
   Future<void> Function(int statusWord)? sendTerminalStatus;
 
+  /// Notifies the Rust chain-app host to discard/reject a parked review when
+  /// the confirmation lifecycle terminates outside explicit approve/reject
+  /// (backstop timeout, superseded by a newer request, or [cancelPending]).
+  ///
+  /// Without this, the Rust session keeps `pending_review` latched and rejects
+  /// every subsequent APDU with `RuntimeError::Busy` (surfaced as `0x6D00`).
+  void Function(int reviewId)? onDiscardChainReview;
+
   /// How long a pending request may stay unresolved before the state layer
   /// answers the host with [Sw.executionError] (0x6400) itself.
   ///
@@ -135,6 +144,7 @@ class SignConfirmation {
     required String signingAddress,
     required String payloadHex,
     Map<String, dynamic>? parsedData,
+    ReviewDocument? reviewDocument,
     String? seedHex,
   }) async {
     await _supersedePending();
@@ -145,6 +155,7 @@ class SignConfirmation {
       signingAddress: signingAddress,
       payloadHex: payloadHex,
       parsedData: parsedData,
+      reviewDocument: reviewDocument,
       seedHex: seedHex,
       chainReviewId: reviewId,
     );
@@ -360,6 +371,7 @@ class SignConfirmation {
     _isResolving = true;
     _cancelBackstops();
 
+    _discardChainReview(req.chainReviewId);
     await _sendTerminalStatus(Sw.executionError);
 
     _addRecord(SignatureRecord(
@@ -383,10 +395,12 @@ class SignConfirmation {
   /// resolved. Answers [Sw.executionError] and triggers
   /// [onAddressRequestResolved]; address requests carry no history entry.
   Future<void> onAddressBackstopTimeout() async {
-    if (_pendingAddress == null || _isResolving) return;
+    final req = _pendingAddress;
+    if (req == null || _isResolving) return;
     _isResolving = true;
     _cancelBackstops();
 
+    _discardChainReview(req.chainReviewId);
     await _sendTerminalStatus(Sw.executionError);
 
     _pendingAddress = null;
@@ -403,12 +417,16 @@ class SignConfirmation {
   Future<void> _supersedePending() async {
     if (_isResolving) return;
 
-    final hadSign = _pendingRequest != null;
-    final hadAddress = _pendingAddress != null;
+    final signReq = _pendingRequest;
+    final addrReq = _pendingAddress;
+    final hadSign = signReq != null;
+    final hadAddress = addrReq != null;
     if (!hadSign && !hadAddress) return;
 
     _isResolving = true;
     _cancelBackstops();
+    if (signReq != null) _discardChainReview(signReq.chainReviewId);
+    if (addrReq != null) _discardChainReview(addrReq.chainReviewId);
     await _sendTerminalStatus(Sw.conditionsNotSatisfied);
     _pendingRequest = null;
     _pendingAddress = null;
@@ -445,6 +463,16 @@ class SignConfirmation {
     }
   }
 
+  void _discardChainReview(int reviewId) {
+    final discard = onDiscardChainReview;
+    if (discard == null) return;
+    try {
+      discard(reviewId);
+    } catch (_) {
+      // Best effort: host notification failure must not wedge local state.
+    }
+  }
+
   /// Drop any pending request without recording a history entry.
   ///
   /// Used when the wallet locks underneath a pending confirmation: the
@@ -460,11 +488,15 @@ class SignConfirmation {
   bool cancelPending() {
     if (_isResolving) return false;
 
-    final hadSign = _pendingRequest != null;
-    final hadAddress = _pendingAddress != null;
+    final signReq = _pendingRequest;
+    final addrReq = _pendingAddress;
+    final hadSign = signReq != null;
+    final hadAddress = addrReq != null;
     if (!hadSign && !hadAddress) return false;
 
     _cancelBackstops();
+    if (signReq != null) _discardChainReview(signReq.chainReviewId);
+    if (addrReq != null) _discardChainReview(addrReq.chainReviewId);
     _pendingRequest = null;
     _pendingAddress = null;
 
@@ -506,14 +538,21 @@ class SignConfirmation {
     _history.clear();
   }
 
+  /// Records a completed signing outcome produced outside the BLE APDU loop
+  /// (e.g. Keystone QR approve / reject / timeout) into the current vault's
+  /// encrypted history (I10 / J5).
+  void recordExternalSign(SignatureRecord record, {String? seedHex}) {
+    _addRecord(record, seedHex);
+  }
+
   void _addRecord(SignatureRecord record, String? seedHex) {
     _history.add(record);
     if (_history.length > maxHistoryRecords) {
       _history.removeRange(0, _history.length - maxHistoryRecords);
     }
     final repo = _historyRepo;
-    if (repo != null && seedHex != null && seedHex.isNotEmpty) {
-      unawaited(_persist(repo, seedHex));
+    if (repo != null) {
+      unawaited(_persist(repo, seedHex ?? ''));
     }
   }
 

@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/models/chain_host_review_mapper.dart';
+import '../../core/models/review_document.dart';
 import '../../generated/l10n/app_localizations.dart';
 import '../../utils/formatting.dart';
 import '../theme/color_tokens.dart';
 import 'common/neo_card.dart';
+import 'review_document_view.dart';
 
 /// Read-only card that renders decoded transaction details.
 ///
@@ -17,6 +20,11 @@ import 'common/neo_card.dart';
 class TxDetailsCard extends StatefulWidget {
   /// Parsed payload from the Rust SDK. Null or empty → raw fallback.
   final Map<String, dynamic>? parsedData;
+
+  /// Optional typed [ReviewDocument] from the Rust chain-app host.
+  /// When provided (or embedded in [parsedData] under `type == 'review_document'`),
+  /// renders directly via [ReviewDocumentView].
+  final ReviewDocument? reviewDocument;
 
   /// Hex-encoded payload that was signed (raw fallback + size).
   final String payloadHex;
@@ -34,6 +42,7 @@ class TxDetailsCard extends StatefulWidget {
     required this.parsedData,
     required this.payloadHex,
     required this.c,
+    this.reviewDocument,
     this.neo = false,
   });
 
@@ -90,6 +99,17 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
 
   @override
   Widget build(BuildContext context) {
+    final structuredDoc = widget.reviewDocument ??
+        ChainHostReviewMapper.extractReviewDocument(widget.parsedData);
+    if (structuredDoc != null) {
+      return ReviewDocumentView(
+        document: structuredDoc,
+        c: c,
+        neo: widget.neo,
+        chainNameResolver: TxDetailsCard.chainName,
+      );
+    }
+
     final parsed = widget.parsedData;
 
     if (parsed == null || parsed.isEmpty) {
@@ -115,6 +135,8 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
         return _buildEthTxDetails(parsed);
       case 'safe_deploy':
         return _buildSafeDeployDetails(parsed);
+      case 'safe_tx':
+        return _buildSafeTxDetails(parsed);
       case 'personal_msg':
         return _buildPersonalMsgDetails(parsed);
       case 'bitcoin_tx':
@@ -808,6 +830,91 @@ class _TxDetailsCardState extends State<TxDetailsCard> {
           ),
         ],
       )),
+    );
+  }
+
+  Widget _buildSafeTxDetails(Map<String, dynamic> data) {
+    final riskLines = data['riskLines'] as List<dynamic>? ?? const [];
+    final dataHex = data['data'] as String?;
+    final gasPrice = data['gasPrice'] as String?;
+    final gasToken = data['gasToken'] as String?;
+    final refundReceiver = data['refundReceiver'] as String?;
+
+    return _card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final line in riskLines) ...[
+            _hpad(_riskLine(line as String)),
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+          ],
+          _hpad(
+            Text(
+              'Safe Transaction (EIP-712)',
+              style: TextStyle(
+                color: widget.neo ? c.accent : c.primary,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          _hpad(_buildAddressRow(
+              c, 'Safe', data['safeAddress'] as String? ?? '')),
+          const SizedBox(height: 10),
+          _divider(),
+          const SizedBox(height: 10),
+          _hpad(_buildAddressRow(
+              c, AppLocalizations.of(context)!.to, data['to'] as String? ?? '')),
+          const SizedBox(height: 10),
+          _divider(),
+          const SizedBox(height: 10),
+          _hpad(_detailRow(c, AppLocalizations.of(context)!.value,
+              '${weiToEth(data['value'] as String? ?? '0')} ETH')),
+          const SizedBox(height: 10),
+          _divider(),
+          const SizedBox(height: 10),
+          _hpad(_detailRow(
+              c, 'Operation', data['operation'] as String? ?? 'Call')),
+          const SizedBox(height: 10),
+          _divider(),
+          const SizedBox(height: 10),
+          _hpad(_detailRow(c, AppLocalizations.of(context)!.nonce,
+              data['nonce'] as String? ?? '0')),
+          if (gasPrice != null) ...[
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+            _hpad(_detailRow(c, 'Gas Price', gasPrice)),
+          ],
+          if (gasToken != null && gasToken.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+            _hpad(_buildAddressRow(c, 'Gas Token', gasToken)),
+          ],
+          if (refundReceiver != null && refundReceiver.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+            _hpad(_buildAddressRow(c, 'Refund To', refundReceiver)),
+          ],
+          if (data['action'] is Map) ...[
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+            _hpad(_buildDecodedAction(data['action'] as Map<String, dynamic>)),
+          ],
+          if (dataHex != null && dataHex.isNotEmpty && dataHex != '0x') ...[
+            const SizedBox(height: 10),
+            _divider(),
+            const SizedBox(height: 10),
+            _hpad(_buildDataField(dataHex)),
+          ],
+        ],
+      ),
     );
   }
 

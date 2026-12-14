@@ -42,22 +42,11 @@ class _MockCryptoService with InertKeyHierarchy, InertExport implements ICryptoS
   @override String? deriveSuiAddress(String s, String p) => throw UnimplementedError();
   @override String? deriveNearAddress(String s, String p) => throw UnimplementedError();
   @override String? deriveTonAddress(String s, String p) => throw UnimplementedError();
-  @override String? parseSignData(String c, String p) => throw UnimplementedError();
   @override String generateMnemonic({int strength = 128}) => throw UnimplementedError();
   @override bool validateMnemonic(String m) => throw UnimplementedError();
   @override String reencodeMnemonic(String m) => throw UnimplementedError();
   @override String? generateMnemonicLang({int strength = 128, required int language}) => throw UnimplementedError();
   @override bool validateMnemonicLang(String m, int l) => throw UnimplementedError();
-  @override Uint8List? deriveSecp256k1PrivateKey(String s, String p) => throw UnimplementedError();
-  @override Uint8List? deriveSecp256k1Extended(String s, String p) => throw UnimplementedError();
-  @override Uint8List? deriveEd25519PrivateKey(String s, String p) => throw UnimplementedError();
-  @override Uint8List? signEthTransaction(String k, String r) => throw UnimplementedError();
-  @override Uint8List? signEthPersonalMessage(String k, String m) => throw UnimplementedError();
-  @override Uint8List? signEthEIP712(String k, String d, String s) => throw UnimplementedError();
-  @override Uint8List? signSolanaMessage(String k, String m) => throw UnimplementedError();
-  @override String? ethAddressFromPrivateKey(String k) => throw UnimplementedError();
-  @override Uint8List? ethPublicKeyBytes(String k) => throw UnimplementedError();
-  @override Uint8List? solanaPublicKeyBytes(String k) => throw UnimplementedError();
   @override String? p2wpkhAddress(String k) => throw UnimplementedError();
   @override String? tronAddressFromPubkey(String k) => throw UnimplementedError();
   @override String? suiAddress(String k) => throw UnimplementedError();
@@ -597,6 +586,79 @@ void main() {
       sc.dispose();
 
       expect(sc.pendingAddressRequest, isNull);
+    });
+  });
+
+  group('chain review discard sync (T-031)', () {
+    test('onSignBackstopTimeout notifies onDiscardChainReview with reviewId',
+        () async {
+      final discarded = <int>[];
+      sc.onDiscardChainReview = discarded.add;
+
+      await sc.interceptChainReview(
+        reviewId: 42,
+        chain: 'eth_tx',
+        derivationPath: "m/44'/60'/0'/0/0",
+        signingAddress: '0xabc123',
+        payloadHex: 'f86c',
+      );
+
+      await sc.onSignBackstopTimeout();
+
+      expect(discarded, [42]);
+      expect(sc.pendingRequest, isNull);
+    });
+
+    test('onAddressBackstopTimeout notifies onDiscardChainReview with reviewId',
+        () async {
+      final discarded = <int>[];
+      sc.onDiscardChainReview = discarded.add;
+
+      await _parkAddress(sc, reviewId: 77);
+
+      await sc.onAddressBackstopTimeout();
+
+      expect(discarded, [77]);
+      expect(sc.pendingAddressRequest, isNull);
+    });
+
+    test('superseding a pending sign or address review discards the old reviewId',
+        () async {
+      final discarded = <int>[];
+      sc.onDiscardChainReview = discarded.add;
+
+      await _parkAddress(sc, reviewId: 10);
+      await sc.interceptChainReview(
+        reviewId: 11,
+        chain: 'eth_tx',
+        derivationPath: "m/44'/60'/0'/0/0",
+        signingAddress: '0xabc123',
+        payloadHex: 'f86c',
+      );
+      await _parkAddress(sc, reviewId: 12);
+
+      expect(discarded, [10, 11]);
+      expect(sc.pendingAddressRequest?.chainReviewId, 12);
+    });
+
+    test('cancelPending discards any pending sign or address reviewId',
+        () async {
+      final discarded = <int>[];
+      sc.onDiscardChainReview = discarded.add;
+
+      await sc.interceptChainReview(
+        reviewId: 91,
+        chain: 'eth_tx',
+        derivationPath: "m/44'/60'/0'/0/0",
+        signingAddress: '0xabc123',
+        payloadHex: 'f86c',
+      );
+      expect(sc.cancelPending(), isTrue);
+
+      await _parkAddress(sc, reviewId: 92);
+      expect(sc.cancelPending(), isTrue);
+
+      expect(discarded, [91, 92]);
     });
   });
 }

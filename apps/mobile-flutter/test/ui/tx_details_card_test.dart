@@ -7,19 +7,33 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:open_ledger_app/core/models/chain_host_review_mapper.dart';
+import 'package:open_ledger_app/core/models/review_document.dart';
 import 'package:open_ledger_app/generated/l10n/app_localizations.dart';
 import 'package:open_ledger_app/ui/theme/color_tokens.dart';
+import 'package:open_ledger_app/ui/widgets/common/highlighted_address_text.dart';
 import 'package:open_ledger_app/ui/widgets/tx_details_card.dart';
 
-Widget _app({Map<String, dynamic>? parsed, String payloadHex = 'dead'}) {
+Widget _app({
+  Map<String, dynamic>? parsed,
+  ReviewDocument? reviewDocument,
+  String payloadHex = 'dead',
+  Locale locale = const Locale('en'),
+  bool neo = false,
+}) {
   return MaterialApp(
-    localizationsDelegates: const [AppLocalizations.delegate],
+    locale: locale,
+    localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     home: Scaffold(
-      body: TxDetailsCard(
-        parsedData: parsed,
-        payloadHex: payloadHex,
-        c: ColorTokens.dark,
+      body: SingleChildScrollView(
+        child: TxDetailsCard(
+          reviewDocument: reviewDocument,
+          parsedData: parsed,
+          payloadHex: payloadHex,
+          c: neo ? ColorTokens.light : ColorTokens.dark,
+          neo: neo,
+        ),
       ),
     ),
   );
@@ -170,5 +184,207 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.textContaining('DelegateCall'), findsOneWidget);
+  });
+
+  group('structured ReviewDocument rendering (T-033)', () {
+    final fullDocumentJson = <String, dynamic>{
+      'operation': 'transaction',
+      'network': {'name': 'Bitcoin', 'chain_id': null},
+      'account': 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+      'parse_status': 'partial',
+      'sections': [
+        {
+          'title_key': 'review.section.bitcoin',
+          'fields': [
+            {
+              'label_key': 'review.field.output_address',
+              'value': {
+                'type': 'address',
+                'value': 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+                'network': 'Bitcoin',
+                'role': 'recipient',
+              },
+            },
+            {
+              'label_key': 'review.field.output_amount',
+              'value': {
+                'type': 'amount',
+                'raw': '1234567890123456789012345',
+                'decimals': 8,
+                'asset': 'sat',
+                'ticker': 'BTC',
+              },
+            },
+            {
+              'label_key': 'review.field.fee',
+              'value': {
+                'type': 'fee',
+                'kind': 'upper_bound',
+                'raw': '15000',
+                'decimals': 8,
+                'asset': 'BTC',
+              },
+            },
+            {
+              'label_key': 'review.field.rbf',
+              'value': {'type': 'boolean', 'value': true},
+            },
+            {
+              'label_key': 'review.field.data',
+              'value': {
+                'type': 'bytes',
+                'value': List.filled(40, 'ab').join(),
+              },
+            },
+            {
+              'label_key': 'review.field.param',
+              'value': {
+                'type': 'structured',
+                'entries': [
+                  {
+                    'label_key': 'review.field.nonce',
+                    'value': {'type': 'text', 'value': '7'},
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      'risks': [
+        {
+          'code': 'eth.delegatecall',
+          'severity': 'critical',
+          'source': 'module',
+        },
+        {
+          'code': 'eth.unlimited_approval',
+          'severity': 'warning',
+          'source': 'module',
+        },
+        {
+          'code': 'bitcoin.psbt',
+          'severity': 'info',
+          'source': 'module',
+        },
+      ],
+    };
+
+    testWidgets(
+      'renders address highlight, BigInt decimals, fee kind, parse status, and risk badges in EN',
+      (tester) async {
+        final doc = ReviewDocument.fromJson(fullDocumentJson);
+        await tester.pumpWidget(_app(reviewDocument: doc));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('review-document-view')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('review-parse-status-partial')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Partially parsed'), findsOneWidget);
+
+        // Distinct Critical / Warning / Info risk badges.
+        expect(find.text('HIGH RISK'), findsOneWidget);
+        expect(find.text('WARNING'), findsOneWidget);
+        expect(find.text('INFO'), findsOneWidget);
+        expect(find.textContaining('DelegateCall'), findsOneWidget);
+        expect(find.textContaining('Unlimited approval'), findsOneWidget);
+        expect(find.textContaining('PSBT signing'), findsOneWidget);
+
+        // Address uses HighlightedAddressText.
+        expect(find.byType(HighlightedAddressText), findsOneWidget);
+        expect(find.text('Output address'), findsOneWidget);
+
+        // Exact BigInt decimal formatting (exceeds double precision).
+        expect(find.text('12345678901234567.89012345 BTC'), findsOneWidget);
+
+        // Fee upper bound never rendered as a fixed fee.
+        expect(find.text('Max 0.00015 BTC'), findsOneWidget);
+
+        // Boolean + nested structured field.
+        expect(find.text('RBF'), findsOneWidget);
+        expect(find.text('Yes'), findsOneWidget);
+        expect(find.text('Nonce'), findsOneWidget);
+        expect(find.text('7'), findsOneWidget);
+
+        // Collapsible bytes toggle.
+        final toggleFinder =
+            find.byKey(const ValueKey('review-bytes-toggle-0:4:review.field.data'));
+        expect(toggleFinder, findsOneWidget);
+        expect(find.textContaining('40'), findsWidgets);
+        await tester.ensureVisible(toggleFinder);
+        await tester.tap(toggleFinder);
+        await tester.pumpAndSettle();
+        expect(find.text('Show less'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'localizes title_key, label_key, risk codes, parse_status, and fee kind in ZH',
+      (tester) async {
+        await tester.pumpWidget(_app(
+          parsed: {
+            'type': ChainHostReviewMapper.reviewDocumentType,
+            'document': fullDocumentJson,
+          },
+          locale: const Locale('zh'),
+          neo: true,
+        ));
+        await tester.pumpAndSettle();
+
+        expect(find.text('比特币交易'), findsOneWidget);
+        expect(find.text('输出地址'), findsOneWidget);
+        expect(find.text('输出金额'), findsOneWidget);
+        expect(find.text('手续费'), findsOneWidget);
+        expect(find.text('上限 0.00015 BTC'), findsOneWidget);
+        expect(find.text('是'), findsOneWidget);
+        expect(find.text('高风险'), findsOneWidget);
+        expect(find.text('警告'), findsOneWidget);
+        expect(find.text('提示'), findsOneWidget);
+        expect(find.textContaining('部分解析'), findsOneWidget);
+        expect(find.textContaining('无限授权'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'gracefully falls back for unknown future wasm keys and opaque parse_status',
+      (tester) async {
+        final futureDoc = ReviewDocument.fromJson(const {
+          'operation': 'transaction',
+          'parse_status': 'opaque',
+          'sections': [
+            {
+              'title_key': 'review.section.future_cosmos',
+              'fields': [
+                {
+                  'label_key': 'review.field.validator_memo',
+                  'value': {'type': 'text', 'value': 'stake-1'},
+                },
+              ],
+            },
+          ],
+          'risks': [
+            {
+              'code': 'cosmos.custom_authz',
+              'severity': 'warning',
+              'source': 'module',
+            },
+          ],
+        });
+
+        await tester.pumpWidget(_app(reviewDocument: futureDoc));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('review-parse-status-opaque')),
+          findsOneWidget,
+        );
+        expect(find.text('Future cosmos'), findsOneWidget);
+        expect(find.text('Validator memo'), findsOneWidget);
+        expect(find.text('stake-1'), findsOneWidget);
+        expect(find.text('Cosmos custom authz'), findsOneWidget);
+      },
+    );
   });
 }

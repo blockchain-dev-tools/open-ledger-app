@@ -1155,4 +1155,296 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get safeSaltNonce => 'ソルトノンス';
+
+  @override
+  String get reviewSectionAddress => 'Address Confirmation';
+
+  @override
+  String get reviewSectionTransaction => 'Transaction';
+
+  @override
+  String get reviewSectionSafeTx => 'Safe Transaction';
+
+  @override
+  String get reviewSectionMessage => 'Message';
+
+  @override
+  String get reviewSectionBitcoin => 'Bitcoin Transaction';
+
+  @override
+  String get reviewSectionSolana => 'Solana Transaction';
+
+  @override
+  String get reviewSectionSui => 'Sui Transaction';
+
+  @override
+  String get reviewSectionTron => 'Tron Transaction';
+
+  @override
+  String get reviewSectionNear => 'NEAR Transaction';
+
+  @override
+  String get reviewSectionTon => 'TON Transaction';
+
+  @override
+  String get reviewFieldAddress => 'Address';
+
+  @override
+  String get reviewFieldData => 'Data';
+
+  @override
+  String get reviewFieldMessage => 'Message';
+
+  @override
+  String get reviewFieldMessageHex => 'Raw hex';
+
+  @override
+  String get reviewFieldHash => 'Hash';
+
+  @override
+  String get reviewFieldPrimaryType => 'Primary type';
+
+  @override
+  String get reviewFieldDomainName => 'Domain';
+
+  @override
+  String get reviewFieldVerifyingContract => 'Verifying contract';
+
+  @override
+  String get reviewFieldSafeTo => 'Target';
+
+  @override
+  String get reviewFieldSafeOperation => 'Operation';
+
+  @override
+  String get reviewFieldSafeGasPrice => 'Safe gas price';
+
+  @override
+  String get reviewFieldSafeGasToken => 'Gas token';
+
+  @override
+  String get reviewFieldSafeRefundReceiver => 'Refund receiver';
+
+  @override
+  String get reviewFieldTokenRecipient => 'Recipient';
+
+  @override
+  String get reviewFieldTokenAmount => 'Token amount';
+
+  @override
+  String get reviewFieldOwnerFrom => 'Owner';
+
+  @override
+  String get reviewFieldDeadline => 'Deadline';
+
+  @override
+  String get reviewFieldInnerMethod => 'Inner method';
+
+  @override
+  String get reviewFieldInnerTokenRecipient => 'Inner recipient';
+
+  @override
+  String get reviewFieldInnerTokenAmount => 'Inner amount';
+
+  @override
+  String get reviewFieldInnerOwnerFrom => 'Inner owner';
+
+  @override
+  String get reviewFieldInnerSpender => 'Inner spender';
+
+  @override
+  String get reviewFieldTxVersion => 'Tx version';
+
+  @override
+  String get reviewFieldInputs => 'Inputs';
+
+  @override
+  String get reviewFieldInputTotal => 'Input total';
+
+  @override
+  String get reviewFieldOutputs => 'Outputs';
+
+  @override
+  String get reviewFieldOutputTotal => 'Output total';
+
+  @override
+  String get reviewFieldFee => 'Fee';
+
+  @override
+  String get reviewFieldFeeRate => 'Fee rate';
+
+  @override
+  String get reviewFieldRbf => 'RBF';
+
+  @override
+  String get reviewFieldLocktime => 'Locktime';
+
+  @override
+  String get reviewFieldLocktimeMode => 'Locktime type';
+
+  @override
+  String get reviewFieldWalletPolicy => 'Wallet policy';
+
+  @override
+  String get reviewFieldInputIndex => 'Input #';
+
+  @override
+  String get reviewFieldInputOutpoint => 'Outpoint';
+
+  @override
+  String get reviewFieldInputAmount => 'Input amount';
+
+  @override
+  String get reviewFieldInputAddress => 'Input address';
+
+  @override
+  String get reviewFieldInputType => 'Input type';
+
+  @override
+  String get reviewFieldInputPath => 'Input path';
+
+  @override
+  String get reviewFieldInputSequence => 'Sequence';
+
+  @override
+  String get reviewFieldInputSighash => 'Sighash';
+
+  @override
+  String get reviewFieldInputOwner => 'Input owner';
+
+  @override
+  String get reviewFieldOutputIndex => 'Output #';
+
+  @override
+  String get reviewFieldOutputAddress => 'Output address';
+
+  @override
+  String get reviewFieldOutputAmount => 'Output amount';
+
+  @override
+  String get reviewFieldOutputType => 'Output type';
+
+  @override
+  String get reviewFieldOutputChange => 'Change';
+
+  @override
+  String get reviewFieldOutputPath => 'Output path';
+
+  @override
+  String get reviewFieldMessageSize => 'Message size';
+
+  @override
+  String get reviewFieldProgram => 'Program';
+
+  @override
+  String get reviewFieldVersion => 'Version';
+
+  @override
+  String get reviewFieldAsset => 'Asset';
+
+  @override
+  String get reviewFieldGasPayment => 'Gas payment';
+
+  @override
+  String get reviewFieldContractIndex => 'Contract #';
+
+  @override
+  String get reviewFieldContractType => 'Contract type';
+
+  @override
+  String get reviewFieldContract => 'Contract';
+
+  @override
+  String get reviewFieldSelector => 'Selector';
+
+  @override
+  String get reviewFieldPermission => 'Permission';
+
+  @override
+  String get reviewFieldParam => 'Parameter';
+
+  @override
+  String get reviewFieldFeeLimit => 'Fee limit';
+
+  @override
+  String get reviewRiskCritical => 'HIGH RISK';
+
+  @override
+  String get reviewRiskWarning => 'WARNING';
+
+  @override
+  String get reviewRiskInfo => 'INFO';
+
+  @override
+  String get reviewRiskEthUnlimitedApproval =>
+      'Unlimited approval — the spender can move the full token balance';
+
+  @override
+  String get reviewRiskEthDelegatecall =>
+      'DelegateCall — the target contract can act as this wallet';
+
+  @override
+  String get reviewRiskEthSafeGasRefund =>
+      'Non-zero Safe gas refund — gasPrice, gasToken, or refundReceiver could drain funds';
+
+  @override
+  String get reviewRiskEthUnknownSelector =>
+      'Unrecognized contract call — verify the target and call value';
+
+  @override
+  String get reviewRiskEthBinaryMessage =>
+      'Unreadable binary message — verify the message hash before signing';
+
+  @override
+  String get reviewRiskBitcoinPsbt =>
+      'PSBT signing — verify all outputs, change addresses, and fee';
+
+  @override
+  String get reviewRiskSolanaUnparsedMessage =>
+      'Unparsed Solana message — verify the payload before approving';
+
+  @override
+  String get reviewRiskTronUnknownContractType =>
+      'Unverified contract type — check the raw payload before signing';
+
+  @override
+  String get reviewRiskTronUnknownSelector =>
+      'Unrecognized contract call — verify the target and call value';
+
+  @override
+  String get reviewRiskTronCriticalContractType =>
+      'Permission or contract-creation transaction — high risk';
+
+  @override
+  String get reviewRiskTronSignByHash =>
+      'Blind signing: only a transaction hash is provided';
+
+  @override
+  String get reviewParsePartial =>
+      'Partially parsed — verify raw data carefully';
+
+  @override
+  String get reviewParseOpaque => 'Unparsed opaque payload — blind signing';
+
+  @override
+  String reviewFeeUpperBound(String amount) {
+    return 'Max $amount';
+  }
+
+  @override
+  String reviewFeeEstimated(String amount) {
+    return 'Est. $amount';
+  }
+
+  @override
+  String get reviewFeeUnknown => 'Unknown';
+
+  @override
+  String get reviewBoolYes => 'Yes';
+
+  @override
+  String get reviewBoolNo => 'No';
+
+  @override
+  String get reviewNetworkLabel => 'Network';
 }

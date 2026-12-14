@@ -15,10 +15,14 @@ class HighlightedAddressText extends StatelessWidget {
   /// Colour tokens for the active theme.
   final ColorTokens c;
 
+  /// Horizontal text alignment (defaults to [TextAlign.start]).
+  final TextAlign textAlign;
+
   const HighlightedAddressText({
     super.key,
     required this.address,
     required this.c,
+    this.textAlign = TextAlign.start,
   });
 
   @override
@@ -26,6 +30,7 @@ class HighlightedAddressText extends StatelessWidget {
     return SelectableText.rich(
       _span(),
       style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+      textAlign: textAlign,
     );
   }
 

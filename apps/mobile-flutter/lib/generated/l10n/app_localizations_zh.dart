@@ -1138,4 +1138,285 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get safeSaltNonce => 'Salt nonce';
+
+  @override
+  String get reviewSectionAddress => '地址确认';
+
+  @override
+  String get reviewSectionTransaction => '交易';
+
+  @override
+  String get reviewSectionSafeTx => 'Safe 交易';
+
+  @override
+  String get reviewSectionMessage => '消息';
+
+  @override
+  String get reviewSectionBitcoin => '比特币交易';
+
+  @override
+  String get reviewSectionSolana => 'Solana 交易';
+
+  @override
+  String get reviewSectionSui => 'Sui 交易';
+
+  @override
+  String get reviewSectionTron => '波场交易';
+
+  @override
+  String get reviewSectionNear => 'NEAR 交易';
+
+  @override
+  String get reviewSectionTon => 'TON 交易';
+
+  @override
+  String get reviewFieldAddress => '地址';
+
+  @override
+  String get reviewFieldData => '调用数据';
+
+  @override
+  String get reviewFieldMessage => '消息内容';
+
+  @override
+  String get reviewFieldMessageHex => '原始十六进制';
+
+  @override
+  String get reviewFieldHash => '哈希';
+
+  @override
+  String get reviewFieldPrimaryType => '主类型';
+
+  @override
+  String get reviewFieldDomainName => '域名称';
+
+  @override
+  String get reviewFieldVerifyingContract => '验证合约';
+
+  @override
+  String get reviewFieldSafeTo => '目标地址';
+
+  @override
+  String get reviewFieldSafeOperation => '操作类型';
+
+  @override
+  String get reviewFieldSafeGasPrice => 'Safe Gas 价格';
+
+  @override
+  String get reviewFieldSafeGasToken => 'Gas 代币';
+
+  @override
+  String get reviewFieldSafeRefundReceiver => '退款接收方';
+
+  @override
+  String get reviewFieldTokenRecipient => '收款方';
+
+  @override
+  String get reviewFieldTokenAmount => '代币数量';
+
+  @override
+  String get reviewFieldOwnerFrom => '所有者';
+
+  @override
+  String get reviewFieldDeadline => '截止时间';
+
+  @override
+  String get reviewFieldInnerMethod => '内层方法';
+
+  @override
+  String get reviewFieldInnerTokenRecipient => '内层收款方';
+
+  @override
+  String get reviewFieldInnerTokenAmount => '内层金额';
+
+  @override
+  String get reviewFieldInnerOwnerFrom => '内层所有者';
+
+  @override
+  String get reviewFieldInnerSpender => '内层授权对象';
+
+  @override
+  String get reviewFieldTxVersion => '交易版本';
+
+  @override
+  String get reviewFieldInputs => '输入数量';
+
+  @override
+  String get reviewFieldInputTotal => '输入总额';
+
+  @override
+  String get reviewFieldOutputs => '输出数量';
+
+  @override
+  String get reviewFieldOutputTotal => '输出总额';
+
+  @override
+  String get reviewFieldFee => '手续费';
+
+  @override
+  String get reviewFieldFeeRate => '费率';
+
+  @override
+  String get reviewFieldRbf => 'RBF 替换';
+
+  @override
+  String get reviewFieldLocktime => '锁定时间';
+
+  @override
+  String get reviewFieldLocktimeMode => '锁定类型';
+
+  @override
+  String get reviewFieldWalletPolicy => '钱包策略';
+
+  @override
+  String get reviewFieldInputIndex => '输入 #';
+
+  @override
+  String get reviewFieldInputOutpoint => '输入来源';
+
+  @override
+  String get reviewFieldInputAmount => '输入金额';
+
+  @override
+  String get reviewFieldInputAddress => '输入地址';
+
+  @override
+  String get reviewFieldInputType => '输入类型';
+
+  @override
+  String get reviewFieldInputPath => '输入路径';
+
+  @override
+  String get reviewFieldInputSequence => '序列号';
+
+  @override
+  String get reviewFieldInputSighash => '签名哈希类型';
+
+  @override
+  String get reviewFieldInputOwner => '输入归属';
+
+  @override
+  String get reviewFieldOutputIndex => '输出 #';
+
+  @override
+  String get reviewFieldOutputAddress => '输出地址';
+
+  @override
+  String get reviewFieldOutputAmount => '输出金额';
+
+  @override
+  String get reviewFieldOutputType => '输出类型';
+
+  @override
+  String get reviewFieldOutputChange => '找零';
+
+  @override
+  String get reviewFieldOutputPath => '输出路径';
+
+  @override
+  String get reviewFieldMessageSize => '消息大小';
+
+  @override
+  String get reviewFieldProgram => '程序';
+
+  @override
+  String get reviewFieldVersion => '版本';
+
+  @override
+  String get reviewFieldAsset => '资产';
+
+  @override
+  String get reviewFieldGasPayment => 'Gas 支付对象';
+
+  @override
+  String get reviewFieldContractIndex => '合约 #';
+
+  @override
+  String get reviewFieldContractType => '合约类型';
+
+  @override
+  String get reviewFieldContract => '合约地址';
+
+  @override
+  String get reviewFieldSelector => '方法选择器';
+
+  @override
+  String get reviewFieldPermission => '权限 ID';
+
+  @override
+  String get reviewFieldParam => '参数';
+
+  @override
+  String get reviewFieldFeeLimit => '费用上限';
+
+  @override
+  String get reviewRiskCritical => '高风险';
+
+  @override
+  String get reviewRiskWarning => '警告';
+
+  @override
+  String get reviewRiskInfo => '提示';
+
+  @override
+  String get reviewRiskEthUnlimitedApproval => '无限授权 — 授权对象可转走全部代币余额';
+
+  @override
+  String get reviewRiskEthDelegatecall => 'DelegateCall — 目标合约可以本钱包身份执行任意逻辑';
+
+  @override
+  String get reviewRiskEthSafeGasRefund =>
+      '非零 Safe Gas 退款参数 — gasPrice、gasToken 或 refundReceiver 可能导致资金流失';
+
+  @override
+  String get reviewRiskEthUnknownSelector => '未识别的合约调用 — 请核对目标合约与金额';
+
+  @override
+  String get reviewRiskEthBinaryMessage => '不可读的二进制消息 — 签名前请核对消息哈希';
+
+  @override
+  String get reviewRiskBitcoinPsbt => 'PSBT 签名 — 请核对所有输出地址、找零与手续费';
+
+  @override
+  String get reviewRiskSolanaUnparsedMessage => '未解析的 Solana 消息 — 批准前请仔细核对载荷';
+
+  @override
+  String get reviewRiskTronUnknownContractType => '未验证的合约类型 — 签名前请检查原始载荷';
+
+  @override
+  String get reviewRiskTronUnknownSelector => '未识别的合约调用 — 请核对目标合约与金额';
+
+  @override
+  String get reviewRiskTronCriticalContractType => '涉及权限变更或合约创建 — 高风险操作';
+
+  @override
+  String get reviewRiskTronSignByHash => '盲签警告：仅提供了交易哈希，无法验证交易明细';
+
+  @override
+  String get reviewParsePartial => '部分解析 — 请仔细核对原始数据';
+
+  @override
+  String get reviewParseOpaque => '未解析的不透明载荷 — 盲签风险';
+
+  @override
+  String reviewFeeUpperBound(String amount) {
+    return '上限 $amount';
+  }
+
+  @override
+  String reviewFeeEstimated(String amount) {
+    return '约 $amount';
+  }
+
+  @override
+  String get reviewFeeUnknown => '未知';
+
+  @override
+  String get reviewBoolYes => '是';
+
+  @override
+  String get reviewBoolNo => '否';
+
+  @override
+  String get reviewNetworkLabel => '网络';
 }

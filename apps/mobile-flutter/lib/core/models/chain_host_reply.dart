@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'review_document.dart';
+
 /// Host-side result of submitting one frame to a Rust chain app (stage 2b).
 ///
 /// The Rust side answers every call with one of these three shapes; anything
@@ -51,6 +53,10 @@ class ChainHostReview extends ChainHostReply {
   });
 
   bool get isSign => actionType == 'sign';
+
+  /// Typed structured review document parsed from [document], or `null` if
+  /// [document] carries no review structure.
+  ReviewDocument? get reviewDocument => ReviewDocument.tryFromJson(document);
 
   /// Content class, taken from the first section's title key.
   String get sectionKind {

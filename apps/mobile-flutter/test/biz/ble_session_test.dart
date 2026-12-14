@@ -21,6 +21,8 @@ import 'package:open_ledger_app/core/models/apdu_message.dart';
 import 'package:open_ledger_app/core/models/ble_types.dart';
 import 'package:open_ledger_app/core/models/chain.dart';
 import 'package:open_ledger_app/core/models/chain_host_reply.dart';
+import 'package:open_ledger_app/core/models/chain_host_review_mapper.dart';
+import 'package:open_ledger_app/core/models/review_document.dart';
 import 'package:open_ledger_app/core/models/vault.dart';
 import 'package:open_ledger_app/core/models/wallet_accounts.dart';
 import 'package:open_ledger_app/protocols/apdu/apdu_constants.dart';
@@ -42,6 +44,7 @@ class _MockWalletService implements IWalletService {
   Future<bool> verifySessionPin(String pin) async => true;
   bool _isUnlocked = false;
   String? _seedHex;
+  String? _activeVaultId;
 
   final List<String> calls = [];
 
@@ -50,6 +53,8 @@ class _MockWalletService implements IWalletService {
 
   @override String? get seedHex => _seedHex;
   set seedHex(String? v) => _seedHex = v;
+
+  set activeVaultId(String? v) => _activeVaultId = v;
 
   @override int get pinAttempts => 0;
   @override int get maxPinAttempts => 5;
@@ -75,7 +80,7 @@ class _MockWalletService implements IWalletService {
   // ── Multi-vault session stubs (unused by these tests) ───────────────
 
   @override List<Vault> get vaults => const [];
-  @override String? get activeVaultId => null;
+  @override String? get activeVaultId => _activeVaultId;
   @override Vault? get activeVault => null;
   @override int? get sessionDepth => null;
   @override bool get isStandInSession => false;
@@ -93,7 +98,7 @@ class _MockWalletService implements IWalletService {
 }
 
 /// Hand-written [IChainHostService] capturing every call.
-class _FakeChainHost implements IChainHostService {
+class _FakeChainHost extends IChainHostService {
   bool available = true;
 
   /// Reply returned by [submit]; `null` models a host that cannot answer.
@@ -105,6 +110,13 @@ class _FakeChainHost implements IChainHostService {
   final List<String> openedApps = [];
   final List<Uint8List> submitted = [];
   final List<int> resolvedIds = [];
+  final List<(int, bool)> resolvedDecisions = [];
+  final List<String> switchedVaults = [];
+  final List<String> lifecycleLog = [];
+
+  /// Optional busy-gate simulation: when non-null, [submit] returns `null`
+  /// (modeling Rust `RuntimeError::Busy`) until [resolve] clears it.
+  int? busyReviewId;
 
   String? seed;
   bool locked = false;
@@ -113,7 +125,10 @@ class _FakeChainHost implements IChainHostService {
   bool get isAvailable => available;
 
   @override
-  void setSeed(String? seedHex) => seed = seedHex;
+  void setSeed(String? seedHex) {
+    seed = seedHex;
+    lifecycleLog.add('setSeed:$seedHex');
+  }
 
   @override
   void openApp(String moduleId) => openedApps.add(moduleId);
@@ -121,12 +136,27 @@ class _FakeChainHost implements IChainHostService {
   @override
   ChainHostReply? submit(Uint8List apdu) {
     submitted.add(apdu);
-    return reply;
+    if (busyReviewId != null) return null;
+    final current = reply;
+    if (current is ChainHostReview) {
+      busyReviewId = current.reviewId;
+    }
+    return current;
   }
+
+  @override
+  ChainHostReply? submitUr(Uint8List cbor) => null;
+
+  @override
+  void clearUrDedup() {}
 
   @override
   Uint8List? resolve(int reviewId, {required bool approved}) {
     resolvedIds.add(reviewId);
+    resolvedDecisions.add((reviewId, approved));
+    if (busyReviewId == reviewId) {
+      busyReviewId = null;
+    }
     return resolveBytes;
   }
 
@@ -139,7 +169,18 @@ class _FakeChainHost implements IChainHostService {
       null;
 
   @override
-  void lock() => locked = true;
+  void lock() {
+    locked = true;
+    busyReviewId = null;
+    lifecycleLog.add('lock');
+  }
+
+  @override
+  void switchVault(String vaultId) {
+    switchedVaults.add(vaultId);
+    busyReviewId = null;
+    lifecycleLog.add('switchVault:$vaultId');
+  }
 }
 
 /// Minimal mock of [IBlePeripheral].
@@ -223,23 +264,12 @@ class _MockCryptoService with InertKeyHierarchy, InertExport implements ICryptoS
   @override String? deriveSuiAddress(String s, String p) => 'mock';
   @override String? deriveNearAddress(String s, String p) => 'mock';
   @override String? deriveTonAddress(String s, String p) => 'mock';
-  @override String? parseSignData(String c, String p) => null;
   @override String generateMnemonic({int strength = 128}) => '';
 
   @override bool validateMnemonic(String m) => true;
   @override String reencodeMnemonic(String m) => m;
   @override String? generateMnemonicLang({int strength = 128, required int language}) => null;
   @override bool validateMnemonicLang(String m, int l) => true;
-  @override Uint8List? deriveSecp256k1PrivateKey(String s, String p) => null;
-  @override Uint8List? deriveSecp256k1Extended(String s, String p) => null;
-  @override Uint8List? deriveEd25519PrivateKey(String s, String p) => null;
-  @override Uint8List? signEthTransaction(String k, String r) => null;
-  @override Uint8List? signEthPersonalMessage(String k, String m) => null;
-  @override Uint8List? signEthEIP712(String k, String d, String s) => null;
-  @override Uint8List? signSolanaMessage(String k, String m) => null;
-  @override String? ethAddressFromPrivateKey(String k) => null;
-  @override Uint8List? ethPublicKeyBytes(String k) => null;
-  @override Uint8List? solanaPublicKeyBytes(String k) => null;
   @override String? p2wpkhAddress(String k) => null;
   @override String? tronAddressFromPubkey(String k) => null;
   @override String? suiAddress(String k) => null;
@@ -675,10 +705,15 @@ void main() {
       expect(req.chainReviewId, 7);
       expect(req.chain, 'eth_tx');
       expect(req.signingAddress, '0xabc');
-      expect(req.parsedData!['to'], '0xdef');
+      expect(req.parsedData!['type'], ChainHostReviewMapper.reviewDocumentType);
+      final doc = req.reviewDocument!;
+      expect(doc.sections.single.titleKey, 'review.section.transaction');
+      final toField = doc.sections.single.fields.single;
+      expect(toField.labelKey, 'review.field.to');
+      expect((toField.value as ReviewAddressValue).value, '0xdef');
     });
 
-    test('a decoded ERC-20 review carries the action and risk lines',
+    test('a decoded ERC-20 review carries structured fields and risks',
         () async {
       chainHost.reply = ChainHostReview(
         reviewId: 9,
@@ -731,24 +766,24 @@ void main() {
 
       await session.onApduCommand(ethSign().toBytes(), 'seed-hex');
 
-      final parsed = signConfirmation.pendingRequest!.parsedData!;
-      expect(parsed['action'], {
-        'method': 'approve',
-        'params': [
-          {
-            'name': 'spender',
-            'type': 'address',
-            'value': '0x9999999999999999999999999999999999999999',
-          },
-          {'name': 'amount', 'type': 'uint256', 'value': '5000000'},
-        ],
-      });
-      expect(parsed['riskLines'], [
-        '[WARNING] Unlimited approval — the spender can move the full token balance',
-      ]);
+      final req = signConfirmation.pendingRequest!;
+      expect(req.parsedData!['type'], ChainHostReviewMapper.reviewDocumentType);
+      final doc = req.reviewDocument!;
+      expect(doc.sections.single.fields.length, 4);
+      expect(
+        (doc.sections.single.fields[1].value as ReviewTextValue).value,
+        'approve',
+      );
+      expect(
+        (doc.sections.single.fields[2].value as ReviewAddressValue).value,
+        '0x9999999999999999999999999999999999999999',
+      );
+      expect(doc.risks.single.code, 'eth.unlimited_approval');
+      expect(doc.risks.single.severity, ReviewRiskSeverity.warning);
     });
 
-    test('an unknown contract call keeps the raw data and warns', () async {
+    test('an unknown contract call keeps the raw bytes field and risk',
+        () async {
       chainHost.reply = ChainHostReview(
         reviewId: 10,
         address: '0xabc',
@@ -789,12 +824,11 @@ void main() {
 
       await session.onApduCommand(ethSign().toBytes(), 'seed-hex');
 
-      final parsed = signConfirmation.pendingRequest!.parsedData!;
-      expect(parsed['action'], isNull);
-      expect(parsed['data'], '0xdeadbeef');
-      expect(parsed['riskLines'], [
-        '[WARNING] Unrecognized contract call — verify the target and call value',
-      ]);
+      final doc = signConfirmation.pendingRequest!.reviewDocument!;
+      final dataField = doc.sections.single.fields[1];
+      expect(dataField.labelKey, 'review.field.data');
+      expect((dataField.value as ReviewBytesValue).hexWithPrefix, '0xdeadbeef');
+      expect(doc.risks.single.code, 'eth.unknown_selector');
     });
 
     test('an address review parks a pending address request', () async {
@@ -830,6 +864,106 @@ void main() {
 
       expect(bytes, Uint8List.fromList([0x90, 0x00]));
       expect(chainHost.resolvedIds, [7]);
+    });
+
+    test('sign backstop timeout discards review in host so next APDU succeeds',
+        () async {
+      chainHost.reply = const ChainHostReview(
+        reviewId: 21,
+        address: '0xabc',
+        path: "m/44'/60'/0'/0/0",
+        network: 'ethereum',
+        actionType: 'sign',
+        payloadHex: 'deadbeef',
+        document: {
+          'sections': [
+            {'title_key': 'review.section.transaction', 'fields': []}
+          ],
+        },
+      );
+
+      await session.onApduCommand(
+          ApduCommand(cla: Cla.os, ins: Ins.ethSign, p1: 0, p2: 0).toBytes(),
+          'seed-hex');
+      expect(chainHost.busyReviewId, 21);
+
+      // Backstop timeout fires — must reject review #21 in the host.
+      await signConfirmation.onSignBackstopTimeout();
+      expect(chainHost.resolvedDecisions, [(21, false)]);
+      expect(chainHost.busyReviewId, isNull);
+
+      // Next APDU succeeds immediately without switching chains or re-locking.
+      chainHost.reply = ChainHostEmit(Uint8List.fromList([0x90, 0x00]));
+      await session.onApduCommand(
+          ApduCommand(cla: Cla.os, ins: Ins.getPublicKey, p1: 0, p2: 0)
+              .toBytes(),
+          'seed-hex');
+      expect(
+          ApduResponse.fromBytes(blePeripheral.sentResponses.last).statusWord,
+          Sw.success);
+    });
+
+    test('address backstop timeout and cancelPending discard review in host',
+        () async {
+      chainHost.reply = const ChainHostReview(
+        reviewId: 31,
+        address: '0xabc',
+        path: "m/44'/60'/0'/0/0",
+        network: 'ethereum',
+        actionType: 'display_address',
+        payloadHex: '',
+        document: {},
+      );
+
+      await session.onApduCommand(
+          ApduCommand(cla: Cla.os, ins: Ins.getPublicKey, p1: 0x01, p2: 0)
+              .toBytes(),
+          'seed-hex');
+      expect(chainHost.busyReviewId, 31);
+
+      await signConfirmation.onAddressBackstopTimeout();
+      expect(chainHost.resolvedDecisions, [(31, false)]);
+      expect(chainHost.busyReviewId, isNull);
+
+      // Park another address review and cancel it.
+      chainHost.reply = const ChainHostReview(
+        reviewId: 32,
+        address: '0xabc',
+        path: "m/44'/60'/0'/0/0",
+        network: 'ethereum',
+        actionType: 'display_address',
+        payloadHex: '',
+        document: {},
+      );
+      await session.onApduCommand(
+          ApduCommand(cla: Cla.os, ins: Ins.getPublicKey, p1: 0x01, p2: 0)
+              .toBytes(),
+          'seed-hex');
+      expect(signConfirmation.cancelPending(), isTrue);
+      expect(chainHost.resolvedDecisions, [(31, false), (32, false)]);
+      expect(chainHost.busyReviewId, isNull);
+    });
+
+    test('trySetApduContext and onActiveVaultChanged switch vault before seed',
+        () {
+      walletService.isUnlocked = true;
+      walletService.activeVaultId = 'vault-alpha';
+      walletService.seedHex = 'seed-alpha';
+      chainHost.lifecycleLog.clear();
+
+      session.trySetApduContext();
+      expect(chainHost.switchedVaults, ['vault-alpha']);
+      expect(
+          chainHost.lifecycleLog, ['switchVault:vault-alpha', 'setSeed:seed-alpha']);
+
+      walletService.activeVaultId = 'vault-beta';
+      walletService.seedHex = 'seed-beta';
+      chainHost.lifecycleLog.clear();
+
+      session.onActiveVaultChanged();
+      expect(chainHost.switchedVaults, ['vault-alpha', 'vault-beta']);
+      expect(
+          chainHost.lifecycleLog, ['switchVault:vault-beta', 'setSeed:seed-beta']);
     });
   });
 
@@ -867,18 +1001,76 @@ void main() {
       expect(chainHost.submitted, isEmpty);
     });
 
-    test('an INS the opened app table does not own is refused with 6D00',
+    test('unknown INS on an active app forwards to Rust ChainHost returning 6D00',
         () async {
       apduHandler.setCurrentApp(LedgerApp.solana);
+      chainHost.reply = ChainHostEmit(Uint8List.fromList([0x6D, 0x00]));
 
       await session.onApduCommand(
           const ApduCommand(cla: Cla.os, ins: 0xFF, p1: 0, p2: 0).toBytes(),
           'seed-hex');
 
+      expect(chainHost.openedApps, ['openledger.solana']);
+      expect(chainHost.submitted.length, 1);
       expect(
           ApduResponse.fromBytes(blePeripheral.sentResponses.single).statusWord,
           Sw.insNotSupported);
+    });
+
+    test('unknown INS on independent CLA forwards to Rust ChainHost without Dart whitelist',
+        () async {
+      chainHost.reply = ChainHostEmit(Uint8List.fromList([0x6D, 0x00]));
+
+      await session.onApduCommand(
+          const ApduCommand(cla: Cla.bitcoin, ins: 0xFE, p1: 0, p2: 0).toBytes(),
+          'seed-hex');
+      await session.onApduCommand(
+          const ApduCommand(cla: Cla.near, ins: 0xFE, p1: 0, p2: 0).toBytes(),
+          'seed-hex');
+
+      expect(chainHost.openedApps, ['openledger.bitcoin', 'openledger.near']);
+      expect(chainHost.submitted.length, 2);
+      expect(
+          ApduResponse.fromBytes(blePeripheral.sentResponses.last).statusWord,
+          Sw.insNotSupported);
+    });
+
+    test('dashboard CLA 0xE0 frame stays local and returns 6D00', () async {
+      apduHandler.setCurrentApp(null);
+
+      await session.onApduCommand(
+          const ApduCommand(cla: Cla.os, ins: 0x04, p1: 0, p2: 0).toBytes(),
+          'seed-hex');
+
       expect(chainHost.submitted, isEmpty);
+      expect(
+          ApduResponse.fromBytes(blePeripheral.sentResponses.single).statusWord,
+          Sw.insNotSupported);
+    });
+
+    test('unknown CLA stays local and returns 6E00', () async {
+      await session.onApduCommand(
+          const ApduCommand(cla: 0x99, ins: 0x01, p1: 0, p2: 0).toBytes(),
+          'seed-hex');
+
+      expect(chainHost.submitted, isEmpty);
+      expect(
+          ApduResponse.fromBytes(blePeripheral.sentResponses.single).statusWord,
+          Sw.claNotSupported);
+    });
+
+    test('ETH handshake probes stay local even while locked', () async {
+      apduHandler.setCurrentApp(LedgerApp.ethereum);
+
+      await session.onApduCommand(
+          const ApduCommand(cla: Cla.os, ins: Ins.getAppConfiguration, p1: 0, p2: 0)
+              .toBytes(),
+          null);
+
+      expect(chainHost.submitted, isEmpty);
+      expect(
+          ApduResponse.fromBytes(blePeripheral.sentResponses.single).statusWord,
+          Sw.success);
     });
   });
 }

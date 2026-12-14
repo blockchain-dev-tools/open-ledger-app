@@ -165,6 +165,7 @@ class _TransactionScreenState extends State<TransactionScreen> {
                 Expanded(
                   child: SingleChildScrollView(
                     child: TxDetailsCard(
+                      reviewDocument: req.reviewDocument,
                       parsedData: req.parsedData,
                       payloadHex: req.payloadHex,
                       c: c,

@@ -2297,6 +2297,558 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Salt nonce'**
   String get safeSaltNonce;
+
+  /// No description provided for @reviewSectionAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Address Confirmation'**
+  String get reviewSectionAddress;
+
+  /// No description provided for @reviewSectionTransaction.
+  ///
+  /// In en, this message translates to:
+  /// **'Transaction'**
+  String get reviewSectionTransaction;
+
+  /// No description provided for @reviewSectionSafeTx.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe Transaction'**
+  String get reviewSectionSafeTx;
+
+  /// No description provided for @reviewSectionMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Message'**
+  String get reviewSectionMessage;
+
+  /// No description provided for @reviewSectionBitcoin.
+  ///
+  /// In en, this message translates to:
+  /// **'Bitcoin Transaction'**
+  String get reviewSectionBitcoin;
+
+  /// No description provided for @reviewSectionSolana.
+  ///
+  /// In en, this message translates to:
+  /// **'Solana Transaction'**
+  String get reviewSectionSolana;
+
+  /// No description provided for @reviewSectionSui.
+  ///
+  /// In en, this message translates to:
+  /// **'Sui Transaction'**
+  String get reviewSectionSui;
+
+  /// No description provided for @reviewSectionTron.
+  ///
+  /// In en, this message translates to:
+  /// **'Tron Transaction'**
+  String get reviewSectionTron;
+
+  /// No description provided for @reviewSectionNear.
+  ///
+  /// In en, this message translates to:
+  /// **'NEAR Transaction'**
+  String get reviewSectionNear;
+
+  /// No description provided for @reviewSectionTon.
+  ///
+  /// In en, this message translates to:
+  /// **'TON Transaction'**
+  String get reviewSectionTon;
+
+  /// No description provided for @reviewFieldAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Address'**
+  String get reviewFieldAddress;
+
+  /// No description provided for @reviewFieldData.
+  ///
+  /// In en, this message translates to:
+  /// **'Data'**
+  String get reviewFieldData;
+
+  /// No description provided for @reviewFieldMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Message'**
+  String get reviewFieldMessage;
+
+  /// No description provided for @reviewFieldMessageHex.
+  ///
+  /// In en, this message translates to:
+  /// **'Raw hex'**
+  String get reviewFieldMessageHex;
+
+  /// No description provided for @reviewFieldHash.
+  ///
+  /// In en, this message translates to:
+  /// **'Hash'**
+  String get reviewFieldHash;
+
+  /// No description provided for @reviewFieldPrimaryType.
+  ///
+  /// In en, this message translates to:
+  /// **'Primary type'**
+  String get reviewFieldPrimaryType;
+
+  /// No description provided for @reviewFieldDomainName.
+  ///
+  /// In en, this message translates to:
+  /// **'Domain'**
+  String get reviewFieldDomainName;
+
+  /// No description provided for @reviewFieldVerifyingContract.
+  ///
+  /// In en, this message translates to:
+  /// **'Verifying contract'**
+  String get reviewFieldVerifyingContract;
+
+  /// No description provided for @reviewFieldSafeTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Target'**
+  String get reviewFieldSafeTo;
+
+  /// No description provided for @reviewFieldSafeOperation.
+  ///
+  /// In en, this message translates to:
+  /// **'Operation'**
+  String get reviewFieldSafeOperation;
+
+  /// No description provided for @reviewFieldSafeGasPrice.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe gas price'**
+  String get reviewFieldSafeGasPrice;
+
+  /// No description provided for @reviewFieldSafeGasToken.
+  ///
+  /// In en, this message translates to:
+  /// **'Gas token'**
+  String get reviewFieldSafeGasToken;
+
+  /// No description provided for @reviewFieldSafeRefundReceiver.
+  ///
+  /// In en, this message translates to:
+  /// **'Refund receiver'**
+  String get reviewFieldSafeRefundReceiver;
+
+  /// No description provided for @reviewFieldTokenRecipient.
+  ///
+  /// In en, this message translates to:
+  /// **'Recipient'**
+  String get reviewFieldTokenRecipient;
+
+  /// No description provided for @reviewFieldTokenAmount.
+  ///
+  /// In en, this message translates to:
+  /// **'Token amount'**
+  String get reviewFieldTokenAmount;
+
+  /// No description provided for @reviewFieldOwnerFrom.
+  ///
+  /// In en, this message translates to:
+  /// **'Owner'**
+  String get reviewFieldOwnerFrom;
+
+  /// No description provided for @reviewFieldDeadline.
+  ///
+  /// In en, this message translates to:
+  /// **'Deadline'**
+  String get reviewFieldDeadline;
+
+  /// No description provided for @reviewFieldInnerMethod.
+  ///
+  /// In en, this message translates to:
+  /// **'Inner method'**
+  String get reviewFieldInnerMethod;
+
+  /// No description provided for @reviewFieldInnerTokenRecipient.
+  ///
+  /// In en, this message translates to:
+  /// **'Inner recipient'**
+  String get reviewFieldInnerTokenRecipient;
+
+  /// No description provided for @reviewFieldInnerTokenAmount.
+  ///
+  /// In en, this message translates to:
+  /// **'Inner amount'**
+  String get reviewFieldInnerTokenAmount;
+
+  /// No description provided for @reviewFieldInnerOwnerFrom.
+  ///
+  /// In en, this message translates to:
+  /// **'Inner owner'**
+  String get reviewFieldInnerOwnerFrom;
+
+  /// No description provided for @reviewFieldInnerSpender.
+  ///
+  /// In en, this message translates to:
+  /// **'Inner spender'**
+  String get reviewFieldInnerSpender;
+
+  /// No description provided for @reviewFieldTxVersion.
+  ///
+  /// In en, this message translates to:
+  /// **'Tx version'**
+  String get reviewFieldTxVersion;
+
+  /// No description provided for @reviewFieldInputs.
+  ///
+  /// In en, this message translates to:
+  /// **'Inputs'**
+  String get reviewFieldInputs;
+
+  /// No description provided for @reviewFieldInputTotal.
+  ///
+  /// In en, this message translates to:
+  /// **'Input total'**
+  String get reviewFieldInputTotal;
+
+  /// No description provided for @reviewFieldOutputs.
+  ///
+  /// In en, this message translates to:
+  /// **'Outputs'**
+  String get reviewFieldOutputs;
+
+  /// No description provided for @reviewFieldOutputTotal.
+  ///
+  /// In en, this message translates to:
+  /// **'Output total'**
+  String get reviewFieldOutputTotal;
+
+  /// No description provided for @reviewFieldFee.
+  ///
+  /// In en, this message translates to:
+  /// **'Fee'**
+  String get reviewFieldFee;
+
+  /// No description provided for @reviewFieldFeeRate.
+  ///
+  /// In en, this message translates to:
+  /// **'Fee rate'**
+  String get reviewFieldFeeRate;
+
+  /// No description provided for @reviewFieldRbf.
+  ///
+  /// In en, this message translates to:
+  /// **'RBF'**
+  String get reviewFieldRbf;
+
+  /// No description provided for @reviewFieldLocktime.
+  ///
+  /// In en, this message translates to:
+  /// **'Locktime'**
+  String get reviewFieldLocktime;
+
+  /// No description provided for @reviewFieldLocktimeMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Locktime type'**
+  String get reviewFieldLocktimeMode;
+
+  /// No description provided for @reviewFieldWalletPolicy.
+  ///
+  /// In en, this message translates to:
+  /// **'Wallet policy'**
+  String get reviewFieldWalletPolicy;
+
+  /// No description provided for @reviewFieldInputIndex.
+  ///
+  /// In en, this message translates to:
+  /// **'Input #'**
+  String get reviewFieldInputIndex;
+
+  /// No description provided for @reviewFieldInputOutpoint.
+  ///
+  /// In en, this message translates to:
+  /// **'Outpoint'**
+  String get reviewFieldInputOutpoint;
+
+  /// No description provided for @reviewFieldInputAmount.
+  ///
+  /// In en, this message translates to:
+  /// **'Input amount'**
+  String get reviewFieldInputAmount;
+
+  /// No description provided for @reviewFieldInputAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Input address'**
+  String get reviewFieldInputAddress;
+
+  /// No description provided for @reviewFieldInputType.
+  ///
+  /// In en, this message translates to:
+  /// **'Input type'**
+  String get reviewFieldInputType;
+
+  /// No description provided for @reviewFieldInputPath.
+  ///
+  /// In en, this message translates to:
+  /// **'Input path'**
+  String get reviewFieldInputPath;
+
+  /// No description provided for @reviewFieldInputSequence.
+  ///
+  /// In en, this message translates to:
+  /// **'Sequence'**
+  String get reviewFieldInputSequence;
+
+  /// No description provided for @reviewFieldInputSighash.
+  ///
+  /// In en, this message translates to:
+  /// **'Sighash'**
+  String get reviewFieldInputSighash;
+
+  /// No description provided for @reviewFieldInputOwner.
+  ///
+  /// In en, this message translates to:
+  /// **'Input owner'**
+  String get reviewFieldInputOwner;
+
+  /// No description provided for @reviewFieldOutputIndex.
+  ///
+  /// In en, this message translates to:
+  /// **'Output #'**
+  String get reviewFieldOutputIndex;
+
+  /// No description provided for @reviewFieldOutputAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Output address'**
+  String get reviewFieldOutputAddress;
+
+  /// No description provided for @reviewFieldOutputAmount.
+  ///
+  /// In en, this message translates to:
+  /// **'Output amount'**
+  String get reviewFieldOutputAmount;
+
+  /// No description provided for @reviewFieldOutputType.
+  ///
+  /// In en, this message translates to:
+  /// **'Output type'**
+  String get reviewFieldOutputType;
+
+  /// No description provided for @reviewFieldOutputChange.
+  ///
+  /// In en, this message translates to:
+  /// **'Change'**
+  String get reviewFieldOutputChange;
+
+  /// No description provided for @reviewFieldOutputPath.
+  ///
+  /// In en, this message translates to:
+  /// **'Output path'**
+  String get reviewFieldOutputPath;
+
+  /// No description provided for @reviewFieldMessageSize.
+  ///
+  /// In en, this message translates to:
+  /// **'Message size'**
+  String get reviewFieldMessageSize;
+
+  /// No description provided for @reviewFieldProgram.
+  ///
+  /// In en, this message translates to:
+  /// **'Program'**
+  String get reviewFieldProgram;
+
+  /// No description provided for @reviewFieldVersion.
+  ///
+  /// In en, this message translates to:
+  /// **'Version'**
+  String get reviewFieldVersion;
+
+  /// No description provided for @reviewFieldAsset.
+  ///
+  /// In en, this message translates to:
+  /// **'Asset'**
+  String get reviewFieldAsset;
+
+  /// No description provided for @reviewFieldGasPayment.
+  ///
+  /// In en, this message translates to:
+  /// **'Gas payment'**
+  String get reviewFieldGasPayment;
+
+  /// No description provided for @reviewFieldContractIndex.
+  ///
+  /// In en, this message translates to:
+  /// **'Contract #'**
+  String get reviewFieldContractIndex;
+
+  /// No description provided for @reviewFieldContractType.
+  ///
+  /// In en, this message translates to:
+  /// **'Contract type'**
+  String get reviewFieldContractType;
+
+  /// No description provided for @reviewFieldContract.
+  ///
+  /// In en, this message translates to:
+  /// **'Contract'**
+  String get reviewFieldContract;
+
+  /// No description provided for @reviewFieldSelector.
+  ///
+  /// In en, this message translates to:
+  /// **'Selector'**
+  String get reviewFieldSelector;
+
+  /// No description provided for @reviewFieldPermission.
+  ///
+  /// In en, this message translates to:
+  /// **'Permission'**
+  String get reviewFieldPermission;
+
+  /// No description provided for @reviewFieldParam.
+  ///
+  /// In en, this message translates to:
+  /// **'Parameter'**
+  String get reviewFieldParam;
+
+  /// No description provided for @reviewFieldFeeLimit.
+  ///
+  /// In en, this message translates to:
+  /// **'Fee limit'**
+  String get reviewFieldFeeLimit;
+
+  /// No description provided for @reviewRiskCritical.
+  ///
+  /// In en, this message translates to:
+  /// **'HIGH RISK'**
+  String get reviewRiskCritical;
+
+  /// No description provided for @reviewRiskWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'WARNING'**
+  String get reviewRiskWarning;
+
+  /// No description provided for @reviewRiskInfo.
+  ///
+  /// In en, this message translates to:
+  /// **'INFO'**
+  String get reviewRiskInfo;
+
+  /// No description provided for @reviewRiskEthUnlimitedApproval.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlimited approval — the spender can move the full token balance'**
+  String get reviewRiskEthUnlimitedApproval;
+
+  /// No description provided for @reviewRiskEthDelegatecall.
+  ///
+  /// In en, this message translates to:
+  /// **'DelegateCall — the target contract can act as this wallet'**
+  String get reviewRiskEthDelegatecall;
+
+  /// No description provided for @reviewRiskEthSafeGasRefund.
+  ///
+  /// In en, this message translates to:
+  /// **'Non-zero Safe gas refund — gasPrice, gasToken, or refundReceiver could drain funds'**
+  String get reviewRiskEthSafeGasRefund;
+
+  /// No description provided for @reviewRiskEthUnknownSelector.
+  ///
+  /// In en, this message translates to:
+  /// **'Unrecognized contract call — verify the target and call value'**
+  String get reviewRiskEthUnknownSelector;
+
+  /// No description provided for @reviewRiskEthBinaryMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Unreadable binary message — verify the message hash before signing'**
+  String get reviewRiskEthBinaryMessage;
+
+  /// No description provided for @reviewRiskBitcoinPsbt.
+  ///
+  /// In en, this message translates to:
+  /// **'PSBT signing — verify all outputs, change addresses, and fee'**
+  String get reviewRiskBitcoinPsbt;
+
+  /// No description provided for @reviewRiskSolanaUnparsedMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Unparsed Solana message — verify the payload before approving'**
+  String get reviewRiskSolanaUnparsedMessage;
+
+  /// No description provided for @reviewRiskTronUnknownContractType.
+  ///
+  /// In en, this message translates to:
+  /// **'Unverified contract type — check the raw payload before signing'**
+  String get reviewRiskTronUnknownContractType;
+
+  /// No description provided for @reviewRiskTronUnknownSelector.
+  ///
+  /// In en, this message translates to:
+  /// **'Unrecognized contract call — verify the target and call value'**
+  String get reviewRiskTronUnknownSelector;
+
+  /// No description provided for @reviewRiskTronCriticalContractType.
+  ///
+  /// In en, this message translates to:
+  /// **'Permission or contract-creation transaction — high risk'**
+  String get reviewRiskTronCriticalContractType;
+
+  /// No description provided for @reviewRiskTronSignByHash.
+  ///
+  /// In en, this message translates to:
+  /// **'Blind signing: only a transaction hash is provided'**
+  String get reviewRiskTronSignByHash;
+
+  /// No description provided for @reviewParsePartial.
+  ///
+  /// In en, this message translates to:
+  /// **'Partially parsed — verify raw data carefully'**
+  String get reviewParsePartial;
+
+  /// No description provided for @reviewParseOpaque.
+  ///
+  /// In en, this message translates to:
+  /// **'Unparsed opaque payload — blind signing'**
+  String get reviewParseOpaque;
+
+  /// No description provided for @reviewFeeUpperBound.
+  ///
+  /// In en, this message translates to:
+  /// **'Max {amount}'**
+  String reviewFeeUpperBound(String amount);
+
+  /// No description provided for @reviewFeeEstimated.
+  ///
+  /// In en, this message translates to:
+  /// **'Est. {amount}'**
+  String reviewFeeEstimated(String amount);
+
+  /// No description provided for @reviewFeeUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Unknown'**
+  String get reviewFeeUnknown;
+
+  /// No description provided for @reviewBoolYes.
+  ///
+  /// In en, this message translates to:
+  /// **'Yes'**
+  String get reviewBoolYes;
+
+  /// No description provided for @reviewBoolNo.
+  ///
+  /// In en, this message translates to:
+  /// **'No'**
+  String get reviewBoolNo;
+
+  /// No description provided for @reviewNetworkLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Network'**
+  String get reviewNetworkLabel;
 }
 
 class _AppLocalizationsDelegate
