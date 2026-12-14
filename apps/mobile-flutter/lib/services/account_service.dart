@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import '../core/interfaces/account_service.dart';
 import '../core/interfaces/chain_host_service.dart';
 import '../core/interfaces/crypto_service.dart';
@@ -62,11 +60,37 @@ class AccountService implements IAccountService {
   Future<WalletAccounts> deriveDefaultAccounts(
       String mnemonic, String passphrase, String seedHex) async {
     final accounts = <ChainAccount>[];
-    for (final entry in defaultPaths.entries) {
-      final account =
-          await deriveSingleAccount(entry.key, entry.value, seedHex);
-      if (account != null) {
-        accounts.add(account);
+
+    // Prefer off-main-isolate batch derivation (Isolate.run) so multi-chain
+    // unlock does not drop UI frames (T-034). Raw private keys stay in Rust.
+    final targets = [
+      for (final entry in defaultPaths.entries) (entry.key, entry.value),
+    ];
+    final batched = seedHex.isNotEmpty
+        ? await _crypto.deriveAccountsBatchAsync(seedHex, targets)
+        : null;
+    if (batched != null && batched.isNotEmpty) {
+      for (final item in batched) {
+        final chain = item['chain'];
+        final path = item['path'];
+        final address = item['address'];
+        final publicKey = item['publicKey'];
+        if (chain != null && path != null && address != null && publicKey != null) {
+          accounts.add(ChainAccount(
+            chain: chain,
+            address: address,
+            derivationPath: path,
+            publicKey: publicKey,
+          ));
+        }
+      }
+    } else {
+      for (final entry in defaultPaths.entries) {
+        final account =
+            await deriveSingleAccount(entry.key, entry.value, seedHex);
+        if (account != null) {
+          accounts.add(account);
+        }
       }
     }
 
@@ -85,28 +109,26 @@ class AccountService implements IAccountService {
     final fromHost = _deriveViaHost(chain, path, seedHex);
     if (fromHost != null) return fromHost;
 
+    if (seedHex.isEmpty) return null;
     final address = _deriveAddress(chain, seedHex, path);
     if (address == null) return null;
 
-    final privKey = _derivePrivateKey(chain, seedHex, path);
-    if (privKey == null) return null;
-
-    // The chain's *real* public key (ADR-011 §4). This field used to hold
-    // `hex(privkey)` for ETH/BTC/Tron/Sui, which leaked the private key into
-    // plaintext storage and made AccountDetail label a private key "公钥".
-    final pubKeyBytes =
-        _crypto.publicKeyForChain(chain, _crypto.hexEncode(privKey));
+    // Derive the chain's real public key directly inside Rust without ever
+    // returning raw private key bytes across FFI to Dart (T-034 / ADR-011 §4).
+    final pubKeyBytes = _crypto.derivePublicKeyForChain(chain, seedHex, path);
+    if (pubKeyBytes == null) return null;
 
     return ChainAccount(
       chain: chain,
       address: address,
       derivationPath: path,
-      publicKey: pubKeyBytes != null ? _crypto.hexEncode(pubKeyBytes) : '',
+      publicKey: _crypto.hexEncode(pubKeyBytes),
     );
   }
 
-  /// Stage 4：本机账户统一入口。只在「路径是该链的标准账户模板」时走 Rust
-  /// 模块，保证任意自定义路径仍由旧实现处理。
+  /// 本机账户统一入口：标准账户模板走 Rust 链模块 `LocalCommand::DeriveAccount`，
+  /// 任意合法自定义路径走 `chain_host_derive_account_by_path`（私钥仅在 Rust 内
+  /// 派生并零化，永不跨 FFI 回传给 Dart，T-034）。
   ///
   /// Bitcoin 有四种地址类型，每种都是模板 `m/{44,49,84,86}'/0'/0'/0/{index}`；
   /// 类型由路径决定，并作为 `accountProfileIndex` 传给模块。
@@ -116,6 +138,10 @@ class AccountService implements IAccountService {
     final moduleId = _moduleIds[chain];
     if (moduleId == null) return null;
 
+    if (seedHex.isNotEmpty) {
+      host.setSeed(seedHex);
+    }
+
     Chain? model;
     for (final candidate in Chain.values) {
       if (candidate.id == chain) {
@@ -123,30 +149,46 @@ class AccountService implements IAccountService {
         break;
       }
     }
-    if (model == null) return null;
-    final index = model.accountIndexFromPath(path);
+    if (model != null) {
+      final index = model.accountIndexFromPath(path);
+      var profileIndex = 0;
+      var matchesStandard = false;
+      if (model == Chain.bitcoin) {
+        final type = BitcoinAddressType.fromPath(path);
+        if (type != null && type.pathForIndex(index) == path) {
+          profileIndex = type.profileIndex;
+          matchesStandard = true;
+        }
+      } else if (model.accountPathForIndex(index) == path) {
+        matchesStandard = true;
+      }
 
-    var profileIndex = 0;
-    if (model == Chain.bitcoin) {
-      final type = BitcoinAddressType.fromPath(path);
-      if (type == null || type.pathForIndex(index) != path) return null;
-      profileIndex = type.profileIndex;
-    } else if (model.accountPathForIndex(index) != path) {
-      return null;
+      if (matchesStandard) {
+        final material = host.deriveAccount(
+          moduleId,
+          accountProfileIndex: profileIndex,
+          addressIndex: index,
+        );
+        if (material != null) {
+          return ChainAccount(
+            chain: chain,
+            address: material.address,
+            derivationPath: path,
+            publicKey: material.publicKeyHex,
+          );
+        }
+      }
     }
 
-    host.setSeed(seedHex);
-    final material = host.deriveAccount(
-      moduleId,
-      accountProfileIndex: profileIndex,
-      addressIndex: index,
-    );
-    if (material == null) return null;
+    // Custom valid derivation path: derive `{address, public_key}` inside Rust
+    // using the host's held seed — never return raw private keys to Dart.
+    final custom = host.deriveAccountByPath(chain, path);
+    if (custom == null) return null;
     return ChainAccount(
       chain: chain,
-      address: material.address,
+      address: custom.address,
       derivationPath: path,
-      publicKey: material.publicKeyHex,
+      publicKey: custom.publicKeyHex,
     );
   }
 
@@ -167,23 +209,6 @@ class AccountService implements IAccountService {
         return _crypto.deriveNearAddress(seedHex, path);
       case 'ton':
         return _crypto.deriveTonAddress(seedHex, path);
-      default:
-        return null;
-    }
-  }
-
-  /// Ed25519 for Solana / Sui / NEAR / TON, secp256k1 for the rest.
-  Uint8List? _derivePrivateKey(String chain, String seedHex, String path) {
-    switch (chain) {
-      case 'solana':
-      case 'sui':
-      case 'near':
-      case 'ton':
-        return _crypto.deriveEd25519PrivateKey(seedHex, path);
-      case 'ethereum':
-      case 'bitcoin':
-      case 'tron':
-        return _crypto.deriveSecp256k1PrivateKey(seedHex, path);
       default:
         return null;
     }

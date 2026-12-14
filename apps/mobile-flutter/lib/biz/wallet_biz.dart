@@ -1,4 +1,5 @@
 import '../core/interfaces/account_service.dart';
+import '../core/interfaces/chain_host_service.dart';
 import '../core/interfaces/mnemonic_service.dart';
 import '../core/interfaces/pin_auth_service.dart';
 import '../core/interfaces/vault_repository.dart';
@@ -20,6 +21,7 @@ class WalletBiz {
   final IAccountService _accountService;
   final IMnemonicService _mnemonicService;
   final IVaultRepository _repo;
+  final IChainHostService? _chainHost;
 
   /// Max allowed PIN attempts before lockout.
   static const int maxPinAttempts = 5;
@@ -61,7 +63,10 @@ class WalletBiz {
     required this._accountService,
     required this._mnemonicService,
     required this._repo,
+    this._chainHost,
   });
+
+  bool get _hasHost => _chainHost != null && _chainHost.isAvailable;
 
   // ── Session getters ─────────────────────────────────────────────────
 
@@ -95,9 +100,15 @@ class WalletBiz {
   /// Pre-computed seed hex for the active vault.
   String? get seedHex => _activeVaultId == null ? null : _seeds[_activeVaultId];
 
-  /// Cached passphrase for the active vault (empty string if none).
-  String? get passphrase =>
-      _activeVaultId == null ? null : (_passphrases[_activeVaultId] ?? '');
+  /// Cached passphrase for the active vault (empty string if none; `null` when
+  /// locked or when secrets are hosted in Rust `Zeroizing` memory).
+  String? get passphrase {
+    if (_activeVaultId == null) return null;
+    if (_passphrases.containsKey(_activeVaultId)) {
+      return _passphrases[_activeVaultId];
+    }
+    return _hasHost ? null : '';
+  }
 
   /// Accounts of the active vault.
   WalletAccounts? get accounts => activeVault?.accounts;
@@ -136,7 +147,7 @@ class WalletBiz {
     final vaultKey = await _pinAuth.deriveKey(pin);
     final encrypted = _pinAuth.encryptWithKey(mnemonic, vaultKey);
     final fingerprint = _mnemonicService.fingerprintMnemonic(mnemonic);
-    final seed = _mnemonicService.mnemonicToSeedHex(mnemonic, passphrase);
+    final seed = await _mnemonicService.mnemonicToSeedHexAsync(mnemonic, passphrase);
     final derived = await _accountService.deriveDefaultAccounts(
       mnemonic,
       passphrase,
@@ -166,9 +177,12 @@ class WalletBiz {
     await _repo.saveVault(vault);
 
     _beginSession(0, [vault], vault.id);
-    _mnemonics[vault.id] = mnemonic;
-    _seeds[vault.id] = seed;
-    _passphrases[vault.id] = passphrase;
+    _storeVaultSecrets(
+      vaultId: vault.id,
+      mnemonic: mnemonic,
+      passphrase: passphrase,
+      seed: seed,
+    );
     await _pinAuth.resetPinAttempts();
 
     return vault.accounts;
@@ -231,8 +245,15 @@ class WalletBiz {
     }
 
     _beginSession(d, vaults, vaults.first.id);
-    for (final v in vaults) {
-      await _loadVaultIntoSession(v, vaultKey);
+    try {
+      for (final v in vaults) {
+        await _loadVaultIntoSession(v, vaultKey);
+      }
+      if (_hasHost) {
+        _chainHost!.activateVault(vaults.first.id);
+      }
+    } finally {
+      _pinAuth.clearMasterKey();
     }
     await _pinAuth.resetPinAttempts();
     return accounts!;
@@ -257,11 +278,14 @@ class WalletBiz {
     if (encPass != null && encPass.isNotEmpty) {
       passphrase = _pinAuth.decryptWithKey(encPass, vaultKey);
     }
-    final seed = _mnemonicService.mnemonicToSeedHex(mnemonic, passphrase);
+    final seed = await _mnemonicService.mnemonicToSeedHexAsync(mnemonic, passphrase);
 
-    _mnemonics[vault.id] = mnemonic;
-    _passphrases[vault.id] = passphrase;
-    _seeds[vault.id] = seed;
+    _storeVaultSecrets(
+      vaultId: vault.id,
+      mnemonic: mnemonic,
+      passphrase: passphrase,
+      seed: seed,
+    );
 
     // Re-derive defaults and merge persisted extras (pre-vault behaviour).
     var refreshed = await _accountService.deriveDefaultAccounts(
@@ -309,43 +333,51 @@ class WalletBiz {
     final vaultKey = _pinAuth.lastMasterKey;
     if (vaultKey == null) throw StateError('Missing session key.');
 
-    final d = _depth!;
-    _assertWalletNotInTier(mnemonic, passphrase);
-    if (d == 0 &&
-        (await _repo.listVaults(depth: 0)).length >= maxNormalVaults) {
-      throw StateError('Vault limit reached ($maxNormalVaults).');
+    try {
+      final d = _depth!;
+      _assertWalletNotInTier(mnemonic, passphrase, vaultKey: vaultKey);
+      if (d == 0 &&
+          (await _repo.listVaults(depth: 0)).length >= maxNormalVaults) {
+        throw StateError('Vault limit reached ($maxNormalVaults).');
+      }
+
+      final encrypted = _pinAuth.encryptWithKey(mnemonic, vaultKey);
+      final fingerprint = _mnemonicService.fingerprintMnemonic(mnemonic);
+      final seed =
+          await _mnemonicService.mnemonicToSeedHexAsync(mnemonic, passphrase);
+      final derived = await _accountService.deriveDefaultAccounts(
+        mnemonic,
+        passphrase,
+        seed,
+      );
+
+      final vault = Vault(
+        id: _repo.newVaultId(),
+        label: label,
+        depth: d,
+        mnemonicEncrypted: encrypted,
+        passphraseEncrypted: (storePassphrase && passphrase.isNotEmpty)
+            ? _pinAuth.encryptWithKey(passphrase, vaultKey)
+            : null,
+        accounts: derived.copyWith(mnemonicFingerprint: fingerprint),
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+        source: source,
+        enigmaLanguage: enigmaLanguage,
+      );
+
+      await _repo.saveVault(vault);
+      _vaults = [..._vaults, vault];
+      _storeVaultSecrets(
+        vaultId: vault.id,
+        mnemonic: mnemonic,
+        passphrase: passphrase,
+        seed: seed,
+      );
+      _setActiveVault(_activeVaultId ?? vault.id);
+      return vault.accounts;
+    } finally {
+      _pinAuth.clearMasterKey();
     }
-
-    final encrypted = _pinAuth.encryptWithKey(mnemonic, vaultKey);
-    final fingerprint = _mnemonicService.fingerprintMnemonic(mnemonic);
-    final seed = _mnemonicService.mnemonicToSeedHex(mnemonic, passphrase);
-    final derived = await _accountService.deriveDefaultAccounts(
-      mnemonic,
-      passphrase,
-      seed,
-    );
-
-    final vault = Vault(
-      id: _repo.newVaultId(),
-      label: label,
-      depth: d,
-      mnemonicEncrypted: encrypted,
-      passphraseEncrypted: (storePassphrase && passphrase.isNotEmpty)
-          ? _pinAuth.encryptWithKey(passphrase, vaultKey)
-          : null,
-      accounts: derived.copyWith(mnemonicFingerprint: fingerprint),
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-      source: source,
-      enigmaLanguage: enigmaLanguage,
-    );
-
-    await _repo.saveVault(vault);
-    _vaults = [..._vaults, vault];
-    _mnemonics[vault.id] = mnemonic;
-    _seeds[vault.id] = seed;
-    _passphrases[vault.id] = passphrase;
-    _setActiveVault(_activeVaultId ?? vault.id);
-    return vault.accounts;
   }
 
   /// Remove a vault from the current session (re-auth gate).
@@ -364,6 +396,8 @@ class WalletBiz {
     _mnemonics.remove(id);
     _seeds.remove(id);
     _passphrases.remove(id);
+    _chainHost?.removeVaultSession(id);
+    _pinAuth.clearMasterKey();
     if (_activeVaultId == id) _setActiveVault(_vaults.first.id);
     onVaultsDestroyed?.call({id});
   }
@@ -381,10 +415,25 @@ class WalletBiz {
   /// Reveal the active vault's mnemonic.
   ///
   /// Requires [pin] to match the **session** tier (I6 re-verification).
+  /// Decrypts on demand using the session key derived by [matchCredential] and
+  /// immediately clears the master key so plaintext mnemonics do not need to
+  /// remain resident in the Dart heap (I5 / T-034).
   Future<String?> revealMnemonic(String pin) async {
     final matched = await _pinAuth.matchCredential(pin);
-    if (matched == null || matched != _depth) return null;
-    return mnemonic;
+    if (matched == null || matched != _depth) {
+      _pinAuth.clearMasterKey();
+      return null;
+    }
+    try {
+      final cached = mnemonic;
+      if (cached != null) return cached;
+      final vault = activeVault;
+      final vaultKey = _pinAuth.lastMasterKey;
+      if (vault == null || vaultKey == null) return null;
+      return _pinAuth.decryptWithKey(vault.mnemonicEncrypted, vaultKey);
+    } finally {
+      _pinAuth.clearMasterKey();
+    }
   }
 
   /// Whether [pin] matches the **current session's** tier credential.
@@ -410,43 +459,65 @@ class WalletBiz {
     if (!isUnlocked) return false;
     final d = _depth!;
     final matched = await _pinAuth.matchCredential(oldPin);
-    if (matched != d) return false;
-    if (await _pinAuth.matchesAnyCredential(newPin)) {
-      throw StateError('The new PIN is already in use by another wallet.');
+    if (matched != d) {
+      _pinAuth.clearMasterKey();
+      return false;
     }
+    final oldKey = _pinAuth.lastMasterKey;
+    try {
+      if (await _pinAuth.matchesAnyCredential(newPin)) {
+        throw StateError('The new PIN is already in use by another wallet.');
+      }
 
-    final newKey = await _pinAuth.deriveKey(newPin);
+      final newKey = await _pinAuth.deriveKey(newPin);
 
-    final originals = <String, Vault>{};
-    final rewritten = <Vault>[];
-    for (final v in List<Vault>.of(_vaults)) {
-      final m = _mnemonics[v.id];
-      if (m == null) continue; // not loaded → nothing to re-encrypt
-      final encPass = v.passphraseEncrypted;
-      originals[v.id] = v;
-      rewritten.add(v.copyWith(
-        mnemonicEncrypted: _pinAuth.encryptWithKey(m, newKey),
-        passphraseEncrypted: (encPass != null && encPass.isNotEmpty)
-            ? _pinAuth.encryptWithKey(_passphrases[v.id] ?? '', newKey)
-            : null,
-      ));
+      final originals = <String, Vault>{};
+      final rewritten = <Vault>[];
+      for (final v in List<Vault>.of(_vaults)) {
+        final String? m;
+        if (_mnemonics.containsKey(v.id)) {
+          m = _mnemonics[v.id];
+        } else if (oldKey != null) {
+          m = _pinAuth.decryptWithKey(v.mnemonicEncrypted, oldKey);
+        } else {
+          m = null;
+        }
+        if (m == null) continue; // not loaded → nothing to re-encrypt
+        final encPass = v.passphraseEncrypted;
+        final String? reencryptedPass;
+        if (encPass != null && encPass.isNotEmpty) {
+          final plainPass = _passphrases.containsKey(v.id)
+              ? (_passphrases[v.id] ?? '')
+              : (oldKey != null ? _pinAuth.decryptWithKey(encPass, oldKey) : '');
+          reencryptedPass = _pinAuth.encryptWithKey(plainPass, newKey);
+        } else {
+          reencryptedPass = null;
+        }
+        originals[v.id] = v;
+        rewritten.add(v.copyWith(
+          mnemonicEncrypted: _pinAuth.encryptWithKey(m, newKey),
+          passphraseEncrypted: reencryptedPass,
+        ));
+      }
+
+      await _rekeyTier(rewritten, originals, () async {
+        // The device salt never changes, so only the verifier is rewritten here.
+        await _repo.setCredential(
+          WalletCredential(
+            depth: d,
+            verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(newKey)),
+          ),
+        );
+      });
+
+      // Storage is consistent — mirror it in the live session.
+      for (final v in rewritten) {
+        _replaceVault(v);
+      }
+      return true;
+    } finally {
+      _pinAuth.clearMasterKey();
     }
-
-    await _rekeyTier(rewritten, originals, () async {
-      // The device salt never changes, so only the verifier is rewritten here.
-      await _repo.setCredential(
-        WalletCredential(
-          depth: d,
-          verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(newKey)),
-        ),
-      );
-    });
-
-    // Storage is consistent — mirror it in the live session.
-    for (final v in rewritten) {
-      _replaceVault(v);
-    }
-    return true;
   }
 
   // ── Stand-in management (ADR-009) ──────────────────────────────────
@@ -606,14 +677,14 @@ class WalletBiz {
   Future<WalletAccounts> addAccount(String chain, String path) async {
     final vault = activeVault;
     final seed = seedHex;
-    if (vault == null || seed == null) {
+    if (vault == null || (!_hasHost && seed == null)) {
       throw StateError('Wallet is locked. Call unlockWallet() first.');
     }
 
     final account = await _accountService.deriveSingleAccount(
       chain,
       path,
-      seed,
+      seed ?? '',
     );
     if (account == null) {
       throw StateError('Failed to derive account for $chain at $path');
@@ -707,7 +778,34 @@ class WalletBiz {
   void _setActiveVault(String id) {
     if (_activeVaultId == id) return;
     _activeVaultId = id;
+    if (_hasHost) {
+      _chainHost!.activateVault(id);
+    }
     onActiveVaultChanged?.call();
+  }
+
+  /// Stores a vault's unlocked secrets in Rust `Zeroizing` memory when
+  /// [IChainHostService] is available (so Dart retains no plaintext mnemonic,
+  /// passphrase, or seed in the GC heap, I5 / T-034). Falls back to Dart maps
+  /// only when running without a native host (unit tests / older native lib).
+  void _storeVaultSecrets({
+    required String vaultId,
+    required String mnemonic,
+    required String passphrase,
+    required String seed,
+  }) {
+    if (_hasHost &&
+        _chainHost!.storeVaultSession(
+          vaultId: vaultId,
+          seedHex: seed,
+          mnemonic: mnemonic,
+          passphrase: passphrase,
+        )) {
+      return;
+    }
+    _mnemonics[vaultId] = mnemonic;
+    _passphrases[vaultId] = passphrase;
+    _seeds[vaultId] = seed;
   }
 
   void _beginSession(int depth, List<Vault> vaults, String activeId) {
@@ -724,6 +822,8 @@ class WalletBiz {
     _mnemonics.clear();
     _seeds.clear();
     _passphrases.clear();
+    _pinAuth.clearMasterKey();
+    _chainHost?.lock();
   }
 
   void _replaceVault(Vault updated) {
@@ -805,10 +905,25 @@ class WalletBiz {
   ///
   /// Assumes the caller passes the mnemonic in canonical form; a differently
   /// formatted spelling of the same phrase would slip through.
-  void _assertWalletNotInTier(String mnemonic, String passphrase) {
+  void _assertWalletNotInTier(
+    String mnemonic,
+    String passphrase, {
+    required String vaultKey,
+  }) {
     for (final v in _vaults) {
-      if (_mnemonics[v.id] == mnemonic &&
-          (_passphrases[v.id] ?? '') == passphrase) {
+      final existingMnemonic = _mnemonics.containsKey(v.id)
+          ? _mnemonics[v.id]
+          : _pinAuth.decryptWithKey(v.mnemonicEncrypted, vaultKey);
+      final String existingPassphrase;
+      if (_passphrases.containsKey(v.id)) {
+        existingPassphrase = _passphrases[v.id] ?? '';
+      } else {
+        final encPass = v.passphraseEncrypted;
+        existingPassphrase = (encPass != null && encPass.isNotEmpty)
+            ? _pinAuth.decryptWithKey(encPass, vaultKey)
+            : '';
+      }
+      if (existingMnemonic == mnemonic && existingPassphrase == passphrase) {
         throw StateError('This wallet is already in this tier.');
       }
     }

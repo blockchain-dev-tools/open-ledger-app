@@ -72,47 +72,6 @@ class _MockCryptoService with InertKeyHierarchy, InertExport implements ICryptoS
       _fail('validateMnemonicLang');
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) =>
-      _fail('deriveSecp256k1PrivateKey');
-
-  @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) =>
-      _fail('deriveSecp256k1Extended');
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) =>
-      _fail('deriveEd25519PrivateKey');
-
-  @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) =>
-      _fail('signEthTransaction');
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
-      _fail('signEthPersonalMessage');
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      _fail('signEthEIP712');
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) =>
-      _fail('signSolanaMessage');
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) =>
-      _fail('ethAddressFromPrivateKey');
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) =>
-      _fail('ethPublicKeyBytes');
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) =>
-      _fail('solanaPublicKeyBytes');
-
-  @override
   String? deriveEthAddress(String seedHex, String path) =>
       _fail('deriveEthAddress');
 
@@ -165,10 +124,6 @@ class _MockCryptoService with InertKeyHierarchy, InertExport implements ICryptoS
   @override
   String? mnemonicFromEntropy(String entropyHex, int language) =>
       _fail('mnemonicFromEntropy');
-
-  @override
-  String? parseSignData(String chain, String payloadHex) =>
-      _fail('parseSignData');
 
   @override
   String? pbkdf2Derive(String pin, String saltHex, int keyLen) =>

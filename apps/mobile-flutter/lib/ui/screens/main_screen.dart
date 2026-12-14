@@ -212,26 +212,45 @@ class _MainScreenState extends State<MainScreen> {
   /// the BLE button greys out for the whole QR session.
   Future<void> _openKeystoneSheet() async {
     final codec = widget.urCodec;
-    // Read the seed live: the route-time copy goes stale if the vault was
-    // re-unlocked, and a locked vault (null) must not export.
-    final seed = widget.appState == null
-        ? widget.qrSeedHex
-        : widget.appState!.walletService?.seedHex;
-    if (codec == null || seed == null) return;
+    final appState = widget.appState;
+    final unlocked = appState == null
+        ? (widget.qrSeedHex != null && widget.qrSeedHex!.isNotEmpty)
+        : (appState.walletService?.isUnlocked ?? false);
+    final seed = appState == null
+        ? (widget.qrSeedHex ?? '')
+        : (appState.walletService?.seedHex ?? '');
+    if (codec == null || !unlocked) return;
 
     final entry = await showKeystoneEntrySheet(context);
     if (!mounted || entry == null) return;
 
+    if (entry == KeystoneEntry.scanAndSign && appState == null) return;
+
     setState(() => _qrSessionActive = true);
+    if (entry == KeystoneEntry.scanAndSign) {
+      appState!.setIdleLockSuppressed(true);
+    }
     try {
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => entry == KeystoneEntry.exportAccount
-              ? KeystoneAccountPage(codec: codec, seedHex: seed)
-              : KeystoneScanPage(codec: codec, seedHex: seed),
+              ? KeystoneAccountPage(
+                  codec: codec,
+                  chainHost: appState?.chainHost,
+                  seedHex: seed,
+                )
+              : KeystoneScanPage(
+                  codec: codec,
+                  chainHost: appState!.chainHost,
+                  onIdleLockSuppressed: appState.setIdleLockSuppressed,
+                  onRecordHistory: appState.recordQrSignHistory,
+                ),
         ),
       );
     } finally {
+      if (entry == KeystoneEntry.scanAndSign) {
+        appState?.setIdleLockSuppressed(false);
+      }
       if (mounted) setState(() => _qrSessionActive = false);
     }
   }

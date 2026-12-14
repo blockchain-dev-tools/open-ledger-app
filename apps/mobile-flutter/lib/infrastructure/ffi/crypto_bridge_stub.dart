@@ -56,41 +56,21 @@ class CryptoBridge {
 
   static String? mnemonicFromEntropy(String entropyHex, int language) => null;
 
-  // ── HD Key Derivation ───────────────────────────────────────────────
+  // ── Safe Public-Key & PIN-Gated Export Derivation (T-034) ───────────
 
-  static Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) => null;
-
-  static Uint8List? deriveSecp256k1Extended(String seedHex, String path) => null;
-
-  static Uint8List? deriveEd25519PrivateKey(String seedHex, String path) => null;
-
-  // ── Signing ─────────────────────────────────────────────────────────
-
-  static Uint8List? signEthTransaction(String privkeyHex, String rlpHex) => null;
-
-  static Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
+  static Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
       null;
 
-  static Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
+  static String? exportEncodedPrivateKey(
+          String chain, String seedHex, String path) =>
       null;
 
-  static Uint8List? signSolanaMessage(String privkeyHex, String messageHex) =>
+  static Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
       null;
-
-  // ── Address from Private Key ────────────────────────────────────────
-
-  static String? ethAddressFromPrivateKey(String privkeyHex) => null;
-
-  static Uint8List? ethPublicKeyBytes(String privkeyHex) => null;
-
-  static Uint8List? solanaPublicKeyBytes(String privkeyHex) => null;
-
-  // ── Export (ADR-011) ────────────────────────────────────────────────
-
-  static Uint8List? publicKeyForChain(String chain, String privkeyHex) => null;
-
-  static String? encodePrivateKey(String chain, String privkeyHex) => null;
 
   // ── Address from Seed + Path ────────────────────────────────────────
 
@@ -116,15 +96,19 @@ class CryptoBridge {
 
   static String? suiAddress(String ed25519PubkeyHex) => null;
 
-  // ── APDU Sign Data Parser ───────────────────────────────────────────
-
-  static String? parseSignData(String chain, String payloadHex) => null;
-
   // ── PIN auth + Mnemonic Encryption ─────────────────────────────────
 
   static String? pbkdf2Derive(String pin, String saltHex, int keyLen) => null;
 
+  static Future<String?> pbkdf2DeriveAsync(
+          String pin, String saltHex, int keyLen) async =>
+      null;
+
   static String? mnemonicToSeed(String mnemonic, {String passphrase = ''}) => null;
+
+  static Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
+      null;
 
   static String? chacha20Encrypt(String plaintext, String pin, String saltHex) =>
       null;

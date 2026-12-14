@@ -31,7 +31,7 @@ const List<String> _enigmaWords = [
   'across', 'act', 'action', 'actor', 'actress', 'actual',
 ];
 
-class _FakeMnemonic implements IMnemonicService {
+class _FakeMnemonic extends IMnemonicService {
   /// Records the arguments of each Enigma derivation.
   final List<({String riddle, String secret, int language})> enigmaCalls = [];
 

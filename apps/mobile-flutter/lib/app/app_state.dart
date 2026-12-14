@@ -62,6 +62,9 @@ class AppState extends ChangeNotifier {
       );
       await _blePeripheral?.sendApduResponse(resp.toBytes());
     };
+    _signConfirmation.onDiscardChainReview = (reviewId) {
+      _bleSession?.resolveChainReview(reviewId, approved: false);
+    };
     _signConfirmation.onRequestPending = () {
       // Reviewing a request must not be interrupted by the idle timer.
       setIdleLockSuppressed(true);
@@ -183,6 +186,7 @@ class AppState extends ChangeNotifier {
     _exportService = ExportService(
       wallet: ws,
       crypto: const CryptoServiceAdapter(),
+      chainHost: _chainHostBridge,
     );
 
     // Verification is the read-only counterpart to export: it recomputes the
@@ -191,6 +195,7 @@ class AppState extends ChangeNotifier {
     _backupVerifier = BackupVerifier(
       wallet: ws,
       crypto: const CryptoServiceAdapter(),
+      chainHost: _chainHostBridge,
     );
 
     notifyListeners();
@@ -241,6 +246,13 @@ class AppState extends ChangeNotifier {
   /// [BleSession] keeps the same Rust-side session and seed.
   final ChainHostBridge _chainHostBridge = ChainHostBridge();
   IChainHostService get chainHost => _chainHostBridge;
+
+  /// Boots the packaged `.wasm` chain modules when the build asked for L2.
+  ///
+  /// Must run before any seed reaches the host. No-op unless the build set
+  /// `--dart-define=CHAIN_HOST_MODE=wasm`, and silent fallback to native on
+  /// any failure (see [ChainHostBridge.loadWasmModules]).
+  Future<void> initializeChainHost() => _chainHostBridge.loadWasmModules();
 
   // ── Keystone QR (T-026 prototype, debug-only) ──────────────────────
 
@@ -401,6 +413,16 @@ class AppState extends ChangeNotifier {
   /// History of all completed signing operations (approved/rejected/timeout).
   List<SignatureRecord> get signHistory => _signConfirmation.history;
 
+  /// Records a completed QR signing outcome (approve / reject / timeout) into
+  /// the active vault's encrypted signing history (I10 / J5).
+  void recordQrSignHistory(SignatureRecord record) {
+    _signConfirmation.recordExternalSign(
+      record,
+      seedHex: _chainHostBridge.isAvailable ? null : _walletService?.seedHex,
+    );
+    notifyListeners();
+  }
+
   // ── History persistence ─────────────────────────────────────────────
 
   IHistoryRepository? _historyRepo;
@@ -424,9 +446,11 @@ class AppState extends ChangeNotifier {
   /// the active vault changes.
   Future<void> loadHistory() async {
     final repo = _historyRepo;
-    final seed = _walletService?.seedHex;
-    final vaultId = _walletService?.activeVaultId;
-    if (repo == null || seed == null || seed.isEmpty) return;
+    final ws = _walletService;
+    if (repo == null || ws == null || !ws.isUnlocked) return;
+    final seed = ws.seedHex ?? '';
+    if (!_chainHostBridge.isAvailable && seed.isEmpty) return;
+    final vaultId = ws.activeVaultId;
     if (vaultId == null || vaultId.isEmpty) return;
     if (_historyLoadedForVault == vaultId) return;
     final records = await repo.load(vaultId, seed);

@@ -12,6 +12,10 @@ abstract class IMnemonicService {
   /// Derive a hex-encoded BIP-39 seed from mnemonic + optional passphrase.
   String mnemonicToSeedHex(String mnemonic, String passphrase);
 
+  /// Off-main-isolate BIP-39 seed derivation (T-034).
+  Future<String> mnemonicToSeedHexAsync(String mnemonic, String passphrase) async =>
+      mnemonicToSeedHex(mnemonic, passphrase);
+
   /// Generate a lightweight fingerprint from the mnemonic.
   /// Returns first 8 hex chars of a hash.
   String fingerprintMnemonic(String mnemonic);

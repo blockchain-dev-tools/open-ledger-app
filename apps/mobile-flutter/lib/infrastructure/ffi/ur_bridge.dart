@@ -25,9 +25,6 @@ typedef _SessionResultDart = Pointer<FfiResult> Function(Pointer<Void>);
 typedef _String1C = Pointer<FfiResult> Function(Pointer<Utf8>);
 typedef _String1Dart = Pointer<FfiResult> Function(Pointer<Utf8>);
 
-typedef _String2C = Pointer<FfiResult> Function(Pointer<Utf8>, Pointer<Utf8>);
-typedef _String2Dart = Pointer<FfiResult> Function(Pointer<Utf8>, Pointer<Utf8>);
-
 typedef _EncodeSignatureC = Pointer<FfiResult> Function(
   Pointer<Utf8>,
   Pointer<Utf8>,
@@ -83,9 +80,6 @@ class UrBridge implements IUrCodec {
       _parseBridge = lib.lookupFunction<_String1C, _String1Dart>(
         'ur_parse_eth_sign_request',
       );
-      _signBridge = lib.lookupFunction<_String2C, _String2Dart>(
-        'ur_sign_eth_request',
-      );
       _encodeSignatureBridge =
           lib.lookupFunction<_EncodeSignatureC, _EncodeSignatureDart>(
             'ur_encode_eth_signature',
@@ -108,7 +102,6 @@ class UrBridge implements IUrCodec {
   late final _ReceiveDart _receiveBridge;
   late final _SessionResultDart _sessionResultBridge;
   late final _String1Dart _parseBridge;
-  late final _String2Dart _signBridge;
   late final _EncodeSignatureDart _encodeSignatureBridge;
   late final _EncodeAccountDart _encodeAccountBridge;
   late final _FreeResultDart _freeResult;
@@ -144,27 +137,6 @@ class UrBridge implements IUrCodec {
       origin: map['origin'] as String?,
       signDataHex: map['signDataHex'] as String? ?? '',
       signingHashHex: map['signingHashHex'] as String? ?? '',
-    );
-  }
-
-  @override
-  EthSignResult signRequest(Uint8List cbor, String seedHex) {
-    _requireAvailable();
-    final cborText = _toNative(CryptoBridge.hexEncode(cbor));
-    final seed = _toNative(seedHex);
-    final String json;
-    try {
-      json = _read(_signBridge(cborText, seed));
-    } finally {
-      malloc.free(cborText);
-      malloc.free(seed);
-    }
-    final map = _decodeMap(json);
-    return EthSignResult(
-      requestIdHex: map['requestId'] as String? ?? '',
-      signature: CryptoBridge.hexToBytes(map['signatureHex'] as String? ?? ''),
-      address: map['address'] as String? ?? '',
-      addressMatches: map['addressMatches'] == true,
     );
   }
 

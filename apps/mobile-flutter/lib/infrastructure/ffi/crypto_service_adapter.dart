@@ -37,62 +37,23 @@ class CryptoServiceAdapter implements ICryptoService {
   bool validateMnemonicLang(String mnemonic, int language) =>
       CryptoBridge.validateMnemonicLang(mnemonic, language);
 
-  // ── HD Key Derivation ───────────────────────────────────────────────
+  // ── Safe Public-Key & PIN-Gated Export Derivation (T-034) ───────────
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) =>
-      CryptoBridge.deriveSecp256k1PrivateKey(seedHex, path);
+  Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
+      CryptoBridge.derivePublicKeyForChain(chain, seedHex, path);
 
   @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) =>
-      CryptoBridge.deriveSecp256k1Extended(seedHex, path);
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) =>
+      CryptoBridge.exportEncodedPrivateKey(chain, seedHex, path);
 
   @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) =>
-      CryptoBridge.deriveEd25519PrivateKey(seedHex, path);
-
-  // ── Signing ─────────────────────────────────────────────────────────
-
-  @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) =>
-      CryptoBridge.signEthTransaction(privkeyHex, rlpHex);
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
-      CryptoBridge.signEthPersonalMessage(privkeyHex, messageHex);
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      CryptoBridge.signEthEIP712(privkeyHex, domainHashHex, structHashHex);
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) =>
-      CryptoBridge.signSolanaMessage(privkeyHex, messageHex);
-
-  // ── Address from Private Key ────────────────────────────────────────
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) =>
-      CryptoBridge.ethAddressFromPrivateKey(privkeyHex);
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) =>
-      CryptoBridge.ethPublicKeyBytes(privkeyHex);
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) =>
-      CryptoBridge.solanaPublicKeyBytes(privkeyHex);
-
-  // ── Export (ADR-011) ────────────────────────────────────────────────
-
-  @override
-  Uint8List? publicKeyForChain(String chain, String privkeyHex) =>
-      CryptoBridge.publicKeyForChain(chain, privkeyHex);
-
-  @override
-  String? encodePrivateKey(String chain, String privkeyHex) =>
-      CryptoBridge.encodePrivateKey(chain, privkeyHex);
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) =>
+      CryptoBridge.deriveAccountsBatchAsync(seedHex, targets);
 
   // ── Address from Seed + Path ────────────────────────────────────────
 
@@ -152,12 +113,6 @@ class CryptoServiceAdapter implements ICryptoService {
   String? mnemonicFromEntropy(String entropyHex, int language) =>
       CryptoBridge.mnemonicFromEntropy(entropyHex, language);
 
-  // ── APDU Sign Data Parser ───────────────────────────────────────────
-
-  @override
-  String? parseSignData(String chain, String payloadHex) =>
-      CryptoBridge.parseSignData(chain, payloadHex);
-
   // ── PIN auth + Mnemonic Encryption ─────────────────────────────────
 
   @override
@@ -165,8 +120,17 @@ class CryptoServiceAdapter implements ICryptoService {
       CryptoBridge.pbkdf2Derive(pin, saltHex, keyLen);
 
   @override
+  Future<String?> pbkdf2DeriveAsync(String pin, String saltHex, int keyLen) =>
+      CryptoBridge.pbkdf2DeriveAsync(pin, saltHex, keyLen);
+
+  @override
   String? mnemonicToSeed(String mnemonic, {String passphrase = ''}) =>
       CryptoBridge.mnemonicToSeed(mnemonic, passphrase: passphrase);
+
+  @override
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) =>
+      CryptoBridge.mnemonicToSeedAsync(mnemonic, passphrase: passphrase);
 
   @override
   String? chacha20Encrypt(String plaintext, String pin, String saltHex) =>

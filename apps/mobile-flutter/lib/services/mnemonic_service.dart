@@ -37,6 +37,20 @@ class MnemonicService implements IMnemonicService {
     return result;
   }
 
+  @override
+  Future<String> mnemonicToSeedHexAsync(
+      String mnemonic, String passphrase) async {
+    final result =
+        await _crypto.mnemonicToSeedAsync(mnemonic, passphrase: passphrase);
+    if (result == null) {
+      throw StateError(
+        'BIP-39 seed derivation failed. The mnemonic may be invalid '
+        '(checksum verification failed).',
+      );
+    }
+    return result;
+  }
+
   // ── Fingerprint ─────────────────────────────────────────────────────
 
   /// Generate a lightweight fingerprint from the mnemonic.

@@ -24,9 +24,6 @@ abstract class IUrCodec {
 
   EthSignRequestView parseSignRequest(Uint8List cbor);
 
-  /// 地址不匹配、typed data、哈希失败都会抛 [UrCodecException]。
-  EthSignResult signRequest(Uint8List cbor, String seedHex);
-
   /// `fragmentLength == 0` 时返回单帧。
   List<String> encodeSignature({
     required String requestIdHex,

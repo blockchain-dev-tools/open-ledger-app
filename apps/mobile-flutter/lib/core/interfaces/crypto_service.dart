@@ -26,61 +26,35 @@ abstract class ICryptoService {
   /// Validate a BIP-39 mnemonic against a specific language.
   bool validateMnemonicLang(String mnemonic, int language);
 
-  // ── HD Key Derivation ───────────────────────────────────────────────
+  // ── Safe Public-Key & PIN-Gated Export Derivation (T-034) ───────────
+  //
+  // Legacy raw-private-key derivation (`deriveSecp256k1PrivateKey`,
+  // `deriveSecp256k1Extended`, `deriveEd25519PrivateKey`), raw-key signing
+  // (`signEth*`, `signSolanaMessage`), raw-key pubkey/address helpers, and
+  // `parseSignData` have been removed: signing goes through `IChainHostService`,
+  // account derivation returns only public keys/addresses, and PIN-gated
+  // private key export returns only the chain-encoded string.
 
-  /// Derive a secp256k1 (Ethereum/Bitcoin) private key from seed.
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path);
-
-  /// Derive a secp256k1 extended key: private key ‖ BIP-32 chain code.
+  /// Derive the chain's **real** public key bytes directly from [seedHex] + [path]
+  /// without ever returning raw private keys across FFI (T-034).
   ///
-  /// Returns 64 bytes (`privKey[32] || chainCode[32]`), or null on failure.
-  /// The chain code is a BIP-32 CKDpriv output that a Ledger host asks for
-  /// explicitly (`GET_PUBLIC_KEY`, `P2 = 0x01`) to rebuild an xpub; it cannot
-  /// be recomputed from the private key alone.
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path);
+  /// Ethereum/Tron → uncompressed 65B, Bitcoin → compressed 33B,
+  /// Solana/Sui/NEAR/TON → Ed25519 32B.
+  Uint8List? derivePublicKeyForChain(String chain, String seedHex, String path);
 
-  /// Derive an Ed25519 (Solana/Sui) private key from seed.
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path);
+  /// PIN-gated private key export (ADR-011 §3 / T-034): derive and encode the
+  /// chain's **importable** private key inside Rust without returning raw
+  /// private key bytes to Dart.
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path);
 
-  // ── Signing ─────────────────────────────────────────────────────────
-
-  /// Sign an Ethereum transaction (raw RLP).
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex);
-
-  /// Sign an Ethereum personal message (EIP-191).
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex);
-
-  /// Sign Ethereum EIP-712 typed structured data.
-  Uint8List? signEthEIP712(
-      String privkeyHex, String domainHashHex, String structHashHex);
-
-  /// Sign a Solana message (Ed25519).
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex);
-
-  // ── Address from Private Key ────────────────────────────────────────
-
-  /// Derive EIP-55 checksummed Ethereum address from private key.
-  String? ethAddressFromPrivateKey(String privkeyHex);
-
-  /// Get uncompressed secp256k1 public key (65 bytes).
-  Uint8List? ethPublicKeyBytes(String privkeyHex);
-
-  /// Extract Ed25519 public key bytes from Solana private key.
-  Uint8List? solanaPublicKeyBytes(String privkeyHex);
-
-  /// The chain's **real** public key bytes (ADR-011 §4).
-  ///
-  /// Replaces the historical bug where `ChainAccount.publicKey` held the
-  /// *private* key hex: Ethereum/Tron → uncompressed 65B, Bitcoin → compressed
-  /// 33B, Solana/Sui → Ed25519 32B. `chain` is one of the five chain ids.
-  Uint8List? publicKeyForChain(String chain, String privkeyHex);
-
-  /// Encode a private key in the chain's **importable** form (ADR-011 §3).
-  ///
-  /// ETH → `0x`+hex, BTC → WIF (compressed, mainnet), SOL → base58(64B
-  /// keypair), Tron → bare hex, Sui → bech32 `suiprivkey1…`. A raw hex dump is
-  /// not importable by most wallets, which is the whole point of exporting.
-  String? encodePrivateKey(String chain, String privkeyHex);
+  /// Off-main-isolate batch account derivation (`chain`, `path`) →
+  /// `[{chain, path, address, publicKey}]`. Returns `null` when unavailable
+  /// so callers can fall back to per-chain derivation.
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
+      null;
 
   // ── Address from Seed + Path ────────────────────────────────────────
 
@@ -130,22 +104,23 @@ abstract class ICryptoService {
   /// Convert raw entropy hex to a BIP-39 mnemonic with the given language.
   String? mnemonicFromEntropy(String entropyHex, int language);
 
-  // ── APDU Sign Data Parser ───────────────────────────────────────────
-
-  /// Parse APDU signing payload into a JSON display structure.
-  ///
-  /// [chain] is one of: ethereum, personal_msg, eip712, solana, bitcoin, tron, sui.
-  /// [payloadHex] is the hex-encoded payload (RLP/message) after the derivation path.
-  /// Returns a JSON string on success, null on parse failure.
-  String? parseSignData(String chain, String payloadHex);
-
   // ── PIN auth + Mnemonic Encryption ─────────────────────────────────
 
   /// Derive a key from PIN + salt using PBKDF2-HMAC-SHA256 (100k iterations).
   String? pbkdf2Derive(String pin, String saltHex, int keyLen);
 
+  /// Off-main-isolate PBKDF2-HMAC-SHA256 (100k iterations) so unlock / change-PIN
+  /// animations do not drop UI frames (T-034).
+  Future<String?> pbkdf2DeriveAsync(String pin, String saltHex, int keyLen) async =>
+      pbkdf2Derive(pin, saltHex, keyLen);
+
   /// Derive a 64-byte BIP-39 seed from mnemonic + optional passphrase.
   String? mnemonicToSeed(String mnemonic, {String passphrase = ''});
+
+  /// Off-main-isolate BIP-39 seed derivation (2048 PBKDF2 rounds, T-034).
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
+      mnemonicToSeed(mnemonic, passphrase: passphrase);
 
   /// Encrypt plaintext using ChaCha20-Poly1305 with a PIN-derived key.
   String? chacha20Encrypt(String plaintext, String pin, String saltHex);

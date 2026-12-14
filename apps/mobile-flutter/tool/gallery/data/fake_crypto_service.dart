@@ -10,13 +10,23 @@ import 'sample_mnemonic.dart';
 /// a [MnemonicService] (Entropy / ImportMnemonic).
 class FakeCryptoService implements ICryptoService {
 
-  // ── Export (ADR-011) — inert: these fakes never export a real key ────
+  // ── Export & Async (T-034) — inert ──────────────────────────────────
 
   @override
-  Uint8List? publicKeyForChain(String chain, String privkeyHex) => null;
+  Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
+      null;
 
   @override
-  String? encodePrivateKey(String chain, String privkeyHex) => null;
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) =>
+      null;
+
+  @override
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
+      null;
 
   @override
   String generateMnemonic({int strength = 128}) => sampleMnemonic;
@@ -38,37 +48,9 @@ class FakeCryptoService implements ICryptoService {
   String? mnemonicToSeed(String mnemonic, {String passphrase = ''}) => null;
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) => null;
-
-  @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) => null;
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) => null;
-
-  @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) => null;
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
       null;
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      null;
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) => null;
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) => null;
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) => null;
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) => null;
 
   @override
   String? deriveEthAddress(String seedHex, String path) => null;
@@ -111,10 +93,12 @@ class FakeCryptoService implements ICryptoService {
   String? mnemonicFromEntropy(String entropyHex, int language) => null;
 
   @override
-  String? parseSignData(String chain, String payloadHex) => null;
+  String? pbkdf2Derive(String pin, String saltHex, int keyLen) => null;
 
   @override
-  String? pbkdf2Derive(String pin, String saltHex, int keyLen) => null;
+  Future<String?> pbkdf2DeriveAsync(
+          String pin, String saltHex, int keyLen) async =>
+      null;
 
   @override
   String? chacha20Encrypt(String plaintext, String pin, String saltHex) =>

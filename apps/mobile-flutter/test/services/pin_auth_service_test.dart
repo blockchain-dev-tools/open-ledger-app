@@ -30,13 +30,33 @@ import 'package:open_ledger_app/services/pin_auth_service.dart';
 /// to verify what was invoked and with which arguments.
 class MockCryptoService implements ICryptoService {
 
-  // ── Export (ADR-011) — inert: these fakes never export a real key ────
+  // ── Export & Async (T-034) — inert ──────────────────────────────────
 
   @override
-  Uint8List? publicKeyForChain(String chain, String privkeyHex) => null;
+  Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
+      null;
 
   @override
-  String? encodePrivateKey(String chain, String privkeyHex) => null;
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) =>
+      null;
+
+  @override
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
+      null;
+
+  @override
+  Future<String?> pbkdf2DeriveAsync(
+          String pin, String saltHex, int keyLen) async =>
+      pbkdf2Derive(pin, saltHex, keyLen);
+
+  @override
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
+      throw UnimplementedError();
 
   // ── Configurable return values ───────────────────────────────────────
 
@@ -144,46 +164,6 @@ class MockCryptoService implements ICryptoService {
       throw UnimplementedError();
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) =>
-      throw UnimplementedError();
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) => throw UnimplementedError();
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) =>
-      throw UnimplementedError();
-
-  @override
   String? deriveEthAddress(String seedHex, String path) =>
       throw UnimplementedError();
 
@@ -233,10 +213,6 @@ class MockCryptoService implements ICryptoService {
 
   @override
   String? mnemonicFromEntropy(String entropyHex, int language) =>
-      throw UnimplementedError();
-
-  @override
-  String? parseSignData(String chain, String payloadHex) =>
       throw UnimplementedError();
 
   @override

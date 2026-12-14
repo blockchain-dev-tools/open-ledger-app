@@ -58,39 +58,6 @@ class FakeCryptoService with InertKeyHierarchy, InertExport implements ICryptoSe
   bool validateMnemonicLang(String mnemonic, int language) => false;
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) => null;
-
-  @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) => null;
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) => null;
-
-  @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) => null;
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
-      null;
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      null;
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) => null;
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) => null;
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) => null;
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) => null;
-
-  @override
   String? deriveEthAddress(String seedHex, String path) => null;
 
   @override
@@ -129,9 +96,6 @@ class FakeCryptoService with InertKeyHierarchy, InertExport implements ICryptoSe
 
   @override
   String? mnemonicFromEntropy(String entropyHex, int language) => null;
-
-  @override
-  String? parseSignData(String chain, String payloadHex) => null;
 
   @override
   String? pbkdf2Derive(String pin, String saltHex, int keyLen) => null;

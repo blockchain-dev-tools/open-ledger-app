@@ -24,27 +24,11 @@ class _MockCryptoService with InertKeyHierarchy implements ICryptoService {
   /// Address returned by chain-specific derive methods.
   String? address;
 
-  /// Private key bytes returned for secp256k1 derivation (ETH, BTC, TRX).
-  Uint8List? secp256k1PrivKey;
-
-  /// Private key bytes returned for Ed25519 derivation (SOL, SUI).
-  Uint8List? ed25519PrivKey;
-
-  /// Public key bytes returned by [solanaPublicKeyBytes].
-  Uint8List? solPubKeyBytes;
-
-  /// Public key bytes returned by [publicKeyForChain] (all chains).
-  ///
-  /// Deliberately distinct from the private keys above, so a test can prove
-  /// the derived `publicKey` is the *public* key, not `hex(privkey)`
-  /// (the bug ADR-011 §4 fixes).
+  /// Public key bytes returned by [derivePublicKeyForChain] (all chains).
   Uint8List? chainPubKeyBytes;
 
   _MockCryptoService({
     this.address,
-    this.secp256k1PrivKey,
-    this.ed25519PrivKey,
-    this.solPubKeyBytes,
     this.chainPubKeyBytes,
   });
 
@@ -71,31 +55,23 @@ class _MockCryptoService with InertKeyHierarchy implements ICryptoService {
   @override
   String? deriveTonAddress(String seedHex, String path) => address;
 
-  // ── HD Key Derivation ─────────────────────────────────────────────────
+  // ── Public Key (direct from seed + path, no raw privkey) ──────────────
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) =>
-      secp256k1PrivKey;
-
-  @override
-  Uint8List? deriveSecp256k1Extended(String seedHex, String path) => null;
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) =>
-      ed25519PrivKey;
-
-  // ── Public Key ────────────────────────────────────────────────────────
-
-  @override
-  Uint8List? solanaPublicKeyBytes(String privkeyHex) => solPubKeyBytes;
-
-  @override
-  Uint8List? publicKeyForChain(String chain, String privkeyHex) =>
+  Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
       chainPubKeyBytes;
 
-  // Not exercised by AccountService.
   @override
-  String? encodePrivateKey(String chain, String privkeyHex) => null;
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) =>
+      null;
+
+  @override
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
+      null;
 
   // ── Hex Utilities ─────────────────────────────────────────────────────
 
@@ -126,30 +102,6 @@ class _MockCryptoService with InertKeyHierarchy implements ICryptoService {
       throw UnimplementedError();
 
   @override
-  Uint8List? signEthTransaction(String privkeyHex, String rlpHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signEthEIP712(
-          String privkeyHex, String domainHashHex, String structHashHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? signSolanaMessage(String privkeyHex, String messageHex) =>
-      throw UnimplementedError();
-
-  @override
-  String? ethAddressFromPrivateKey(String privkeyHex) =>
-      throw UnimplementedError();
-
-  @override
-  Uint8List? ethPublicKeyBytes(String privkeyHex) => throw UnimplementedError();
-
-  @override
   String? p2wpkhAddress(String compressedPubkeyHex) =>
       throw UnimplementedError();
 
@@ -174,15 +126,21 @@ class _MockCryptoService with InertKeyHierarchy implements ICryptoService {
       throw UnimplementedError();
 
   @override
-  String? parseSignData(String chain, String payloadHex) =>
-      throw UnimplementedError();
-
-  @override
   String? pbkdf2Derive(String pin, String saltHex, int keyLen) =>
       throw UnimplementedError();
 
   @override
+  Future<String?> pbkdf2DeriveAsync(
+          String pin, String saltHex, int keyLen) async =>
+      throw UnimplementedError();
+
+  @override
   String? mnemonicToSeed(String mnemonic, {String passphrase = ''}) =>
+      throw UnimplementedError();
+
+  @override
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
       throw UnimplementedError();
 
   @override
@@ -270,10 +228,8 @@ void main() {
   // ── 2. deriveSingleAccount — ethereum ───────────────────────────────
 
   test('deriveSingleAccount returns ChainAccount for ethereum', () async {
-    final privKey = _bytes('cafebabe');
     final mock = _MockCryptoService(
       address: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B',
-      secp256k1PrivKey: privKey,
       chainPubKeyBytes: _bytes('04a1b2c3'),
     );
     final service = AccountService(crypto: mock);
@@ -306,12 +262,9 @@ void main() {
 
   test('deriveSingleAccount returns ChainAccount for solana with public key',
       () async {
-    final edPriv = _bytes('deadbeef');
     final solPub = _bytes('baadf00d');
     final mock = _MockCryptoService(
       address: '7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV',
-      ed25519PrivKey: edPriv,
-      solPubKeyBytes: solPub,
       chainPubKeyBytes: solPub,
     );
     final service = AccountService(crypto: mock);
@@ -329,14 +282,10 @@ void main() {
 
   test('deriveDefaultAccounts covers the default visible chains',
       () async {
-    final privKey = _bytes('cafebabe');
-    final edPriv = _bytes('deadbeef');
     final solPub = _bytes('baadf00d');
     final mock = _MockCryptoService(
       address: '0xTest1234',
-      secp256k1PrivKey: privKey,
-      ed25519PrivKey: edPriv,
-      solPubKeyBytes: solPub,
+      chainPubKeyBytes: solPub,
     );
     final service = AccountService(crypto: mock);
 
@@ -428,18 +377,12 @@ void main() {
 
   group('deriveSingleAccount — all 5 chains', () {
     late AccountService service;
-    final secpPriv = _bytes('cafebabe');
-    final edPriv = _bytes('deadbeef');
-    final solPub = _bytes('baadf00d');
     final chainPub = _bytes('02feedface');
 
     setUp(() {
       service = AccountService(
         crypto: _MockCryptoService(
           address: '0xAllChains',
-          secp256k1PrivKey: secpPriv,
-          ed25519PrivKey: edPriv,
-          solPubKeyBytes: solPub,
           chainPubKeyBytes: chainPub,
         ),
       );
@@ -517,7 +460,6 @@ void main() {
       final service = AccountService(
         crypto: _MockCryptoService(
           address: '0xLegacy',
-          secp256k1PrivKey: _bytes('cafebabe'),
           chainPubKeyBytes: _bytes('04cafe'),
         ),
         chainHost: host,
@@ -538,7 +480,6 @@ void main() {
       final service = AccountService(
         crypto: _MockCryptoService(
           address: '0xLegacy',
-          secp256k1PrivKey: _bytes('cafebabe'),
           chainPubKeyBytes: _bytes('04cafe'),
         ),
         chainHost: host,
@@ -587,7 +528,6 @@ void main() {
       final service = AccountService(
         crypto: _MockCryptoService(
           address: 'legacybtc',
-          secp256k1PrivKey: _bytes('cafebabe'),
           chainPubKeyBytes: _bytes('02cafe'),
         ),
         chainHost: host,
@@ -599,15 +539,40 @@ void main() {
       expect(account!.address, 'legacybtc');
       expect(host.calls, isEmpty);
     });
+
+    test('routes custom valid derivation paths through host.deriveAccountByPath',
+        () async {
+      final host = _FakeChainHost(
+        material: null,
+        customPathMaterial: const ChainAccountMaterial(
+          address: '0xCustomHostAddr',
+          publicKeyHex: '04custompub',
+        ),
+      );
+      final service = AccountService(
+        crypto: _MockCryptoService(address: '0xShouldNotFallback'),
+        chainHost: host,
+      );
+
+      final account = await service.deriveSingleAccount(
+          'ethereum', "m/44'/60'/2'/0/7", _testSeed);
+
+      expect(account, isNotNull);
+      expect(account!.address, '0xCustomHostAddr');
+      expect(account.publicKey, '04custompub');
+      expect(host.customPathCalls, ["ethereum:m/44'/60'/2'/0/7"]);
+    });
   });
 }
 
 /// Minimal [IChainHostService] stand-in for the local-account tests.
-class _FakeChainHost implements IChainHostService {
-  _FakeChainHost({required this.material});
+class _FakeChainHost extends IChainHostService {
+  _FakeChainHost({required this.material, this.customPathMaterial});
 
   final ChainAccountMaterial? material;
+  final ChainAccountMaterial? customPathMaterial;
   final List<String> calls = <String>[];
+  final List<String> customPathCalls = <String>[];
   final List<int> profileIndexes = <int>[];
 
   @override
@@ -622,6 +587,12 @@ class _FakeChainHost implements IChainHostService {
   }
 
   @override
+  ChainAccountMaterial? deriveAccountByPath(String chain, String path) {
+    customPathCalls.add('$chain:$path');
+    return customPathMaterial;
+  }
+
+  @override
   void setSeed(String? seedHex) {}
 
   @override
@@ -631,8 +602,17 @@ class _FakeChainHost implements IChainHostService {
   ChainHostReply? submit(Uint8List apdu) => null;
 
   @override
+  ChainHostReply? submitUr(Uint8List cbor) => null;
+
+  @override
+  void clearUrDedup() {}
+
+  @override
   Uint8List? resolve(int reviewId, {required bool approved}) => null;
 
   @override
   void lock() {}
+
+  @override
+  void switchVault(String vaultId) {}
 }

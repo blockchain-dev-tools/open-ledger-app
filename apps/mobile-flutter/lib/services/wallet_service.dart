@@ -1,5 +1,6 @@
 import '../biz/wallet_biz.dart';
 import '../core/interfaces/account_service.dart';
+import '../core/interfaces/chain_host_service.dart';
 import '../core/interfaces/mnemonic_service.dart';
 import '../core/interfaces/pin_auth_service.dart';
 import '../core/interfaces/vault_repository.dart';
@@ -21,12 +22,14 @@ class WalletService implements IWalletService {
     required IAccountService accountService,
     required IMnemonicService mnemonicService,
     required IVaultRepository repo,
+    IChainHostService? chainHost,
   })  : _pinAuth = pinAuth,
         _biz = WalletBiz(
           pinAuth: pinAuth,
           accountService: accountService,
           mnemonicService: mnemonicService,
           repo: repo,
+          chainHost: chainHost,
         );
 
   // ── Wallet existence / lock ────────────────────────────────────────

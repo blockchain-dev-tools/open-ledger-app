@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:open_ledger_app/biz/wallet_biz.dart';
 import 'package:open_ledger_app/core/interfaces/account_service.dart';
+import 'package:open_ledger_app/core/interfaces/chain_host_service.dart';
 import 'package:open_ledger_app/core/interfaces/mnemonic_service.dart';
 import 'package:open_ledger_app/core/interfaces/pin_auth_service.dart';
 import 'package:open_ledger_app/core/interfaces/storage.dart';
@@ -226,7 +227,7 @@ class _MockAccountService implements IAccountService {
       };
 }
 
-class _MockMnemonicService implements IMnemonicService {
+class _MockMnemonicService extends IMnemonicService {
   String? fingerprintResult;
   String? seedHexResult;
 
@@ -1469,4 +1470,92 @@ void main() {
       expect(await failRepo.listVaults(depth: 0), hasLength(1));
     });
   });
+
+  group('T-034: Rust Zeroizing session secret convergence', () {
+    test(
+        'when chainHost is available, Dart retains no plaintext mnemonic/seed/passphrase '
+        'and revealMnemonic/updatePin/lock operate cleanly', () async {
+      final host = _RecordingVaultHost();
+      final hostedBiz = WalletBiz(
+        pinAuth: pinAuth,
+        accountService: accountService,
+        mnemonicService: mnemonicService,
+        repo: repo,
+        chainHost: host,
+      );
+      pinAuth.credentialPins[testPin] = 0;
+      pinAuth.decryptResult = testMnemonic;
+      mnemonicService.seedHexResult = 'seed-hex-zeroized-in-rust';
+
+      await hostedBiz.setupWallet(
+        testMnemonic,
+        pin: testPin,
+        passphrase: 'secret-pass',
+        storePassphrase: true,
+      );
+
+      // Plaintext secrets are hosted in Rust, NOT retained in Dart maps.
+      expect(hostedBiz.isUnlocked, isTrue);
+      expect(hostedBiz.mnemonic, isNull);
+      expect(hostedBiz.seedHex, isNull);
+      expect(hostedBiz.passphrase, isNull);
+      expect(host.storedVaults, hasLength(1));
+
+      // revealMnemonic decrypts on demand and clears master key afterwards.
+      final revealed = await hostedBiz.revealMnemonic(testPin);
+      expect(revealed, testMnemonic);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      // updatePin re-encrypts vaults on demand without Dart _mnemonics cache.
+      final changed = await hostedBiz.updatePin(testPin, '654321');
+      expect(changed, isTrue);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      // lock() clears Rust session and master key.
+      hostedBiz.lock();
+      expect(hostedBiz.isUnlocked, isFalse);
+      expect(host.lockCalls, greaterThanOrEqualTo(1));
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+  });
+}
+
+class _RecordingVaultHost extends IChainHostService {
+  final List<String> storedVaults = [];
+  final List<String> activatedVaults = [];
+  int lockCalls = 0;
+
+  @override
+  bool get isAvailable => true;
+
+  @override
+  bool storeVaultSession({
+    required String vaultId,
+    required String seedHex,
+    required String mnemonic,
+    required String passphrase,
+  }) {
+    storedVaults.add(vaultId);
+    return true;
+  }
+
+  @override
+  bool activateVault(String vaultId) {
+    activatedVaults.add(vaultId);
+    return true;
+  }
+
+  @override
+  void lock() {
+    lockCalls++;
+  }
+
+  @override
+  void setSeed(String? seedHex) {}
+
+  @override
+  void openApp(String moduleId) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }

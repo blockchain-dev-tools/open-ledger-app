@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import '../models/chain_host_reply.dart';
+import '../models/ur_qr.dart';
 
 /// One locally derived account: display address plus the chain's real public
 /// key (uncompressed 65B for ETH/Tron, compressed 33B for BTC, Ed25519 32B for
@@ -34,6 +35,17 @@ abstract class IChainHostService {
   /// Submits one complete APDU. Returns `null` to request the legacy path.
   ChainHostReply? submit(Uint8List apdu);
 
+  /// Submits a decoded Keystone `eth-sign-request` CBOR payload through
+  /// `Wire::Ur` (T-032). Returns [ChainHostReview] on success,
+  /// `ChainHostStatus('error', status: ...)` on host/validation error (e.g.
+  /// duplicate/missing `request-id`, address mismatch), or `null` when the
+  /// native symbol is unavailable.
+  ChainHostReply? submitUr(Uint8List cbor);
+
+  /// Clears the session-scoped QR `request-id` deduplication cache (I9 / I15.2),
+  /// e.g. on QR session timeout.
+  void clearUrDedup();
+
   /// Resolves a parked review. Returns the bytes to send to the wallet, or
   /// `null` when the host could not produce a terminal response.
   Uint8List? resolve(int reviewId, {required bool approved});
@@ -47,6 +59,66 @@ abstract class IChainHostService {
     required int addressIndex,
   });
 
+  /// Derives `{address, publicKeyHex}` for any valid custom derivation [path]
+  /// using the Rust-held seed (T-034). Raw private keys never leave Rust.
+  ChainAccountMaterial? deriveAccountByPath(String chain, String path) => null;
+
+  /// PIN-gated private key export (ADR-011 §3 / T-034): derives and encodes
+  /// the account's importable private key inside Rust using the Rust-held seed.
+  String? exportPrivateKey(String chain, String path) => null;
+
+  /// Encrypts signing-history JSON using the Rust-held active vault seed
+  /// (I10 / T-034). Returns `null` when locked or symbol unavailable.
+  String? historyEncrypt(String plaintext) => null;
+
+  /// Decrypts signing-history ciphertext using the Rust-held active vault seed
+  /// (I10 / T-034). Returns `null` when locked, wrong vault, or unavailable.
+  String? historyDecrypt(String cipherHex) => null;
+
+  /// Stores an unlocked vault's secrets in Rust `Zeroizing` memory (I5 / T-034).
+  /// Returns `true` when accepted by Rust; `false` when the symbol is missing
+  /// (older native library), allowing callers to degrade cleanly.
+  bool storeVaultSession({
+    required String vaultId,
+    required String seedHex,
+    required String mnemonic,
+    required String passphrase,
+  }) =>
+      false;
+
+  /// Activates a vault already stored in the Rust `Zeroizing` session without
+  /// passing `seedHex` across FFI (I5 / T-034).
+  bool activateVault(String vaultId) => false;
+
+  /// Removes and zeroizes a single vault's secrets from Rust memory (I5 / T-034).
+  void removeVaultSession(String vaultId) {}
+
+  /// Read-only backup verification against Rust-held session secrets
+  /// (ADR-011 §5 / T-034). Returns `'match'`, `'mismatch'`, `'unavailable'`,
+  /// or `null` when the native symbol is unavailable.
+  String? verifyBackup({
+    required String mode,
+    required String inputA,
+    String inputB = '',
+    String expected = '',
+  }) =>
+      null;
+
+  /// Encodes Keystone `crypto-account` / `crypto-multi-accounts` QR frames
+  /// using the Rust-held active vault seed (T-034).
+  CryptoAccountExport? encodeCryptoAccount({
+    required String path,
+    int count = 1,
+    bool accountLevel = false,
+    int fragmentLength = 0,
+  }) =>
+      null;
+
   /// Drops the seed and invalidates every pending approval.
   void lock();
+
+  /// Binds the host to [vaultId] so frozen approvals commit to the real active
+  /// vault instead of the default placeholder. Invalidates prior vault
+  /// approvals and clears any previous vault seed.
+  void switchVault(String vaultId);
 }

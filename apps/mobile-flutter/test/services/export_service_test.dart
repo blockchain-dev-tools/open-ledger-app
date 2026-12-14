@@ -18,25 +18,12 @@ import 'package:open_ledger_app/services/export_service.dart';
 
 /// Records every derivation / encoding call so the dispatch is observable.
 class _RecordingCrypto implements ICryptoService {
-  final List<({String path, bool ed25519})> derives = [];
-  final List<({String chain, String hex})> encodes = [];
+  final List<({String chain, String seedHex, String path})> exports = [];
 
   @override
-  Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) {
-    derives.add((path: path, ed25519: false));
-    return Uint8List.fromList(List<int>.filled(32, 0x11));
-  }
-
-  @override
-  Uint8List? deriveEd25519PrivateKey(String seedHex, String path) {
-    derives.add((path: path, ed25519: true));
-    return Uint8List.fromList(List<int>.filled(32, 0x22));
-  }
-
-  @override
-  String? encodePrivateKey(String chain, String privkeyHex) {
-    encodes.add((chain: chain, hex: privkeyHex));
-    return '$chain:$privkeyHex';
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) {
+    exports.add((chain: chain, seedHex: seedHex, path: path));
+    return '$chain:$path';
   }
 
   @override
@@ -57,6 +44,9 @@ class _FakeWallet implements IWalletService {
   String? passphraseEncrypted;
   String? mnemonicValue;
   String sessionPin = '123456';
+
+  @override
+  bool get isUnlocked => seedHexValue != null && seedHexValue!.isNotEmpty;
 
   @override
   String? get seedHex => seedHexValue;
@@ -140,41 +130,32 @@ void main() {
   });
 
   group('encodePrivateKey — chain dispatch', () {
-    test('secp256k1 chains derive via the secp path', () async {
+    test('secp256k1 chains export via seed→encoded FFI without raw privkey', () async {
       for (final account in [_ethAccount, _btcAccount, _tronAccount]) {
-        service.encodePrivateKey(account);
+        final encoded = service.encodePrivateKey(account);
 
-        expect(crypto.derives.last.ed25519, isFalse,
-            reason: '${account.chain} must use secp256k1');
-        expect(crypto.derives.last.path, account.derivationPath);
-        expect(crypto.encodes.last.chain, account.chain);
+        expect(encoded, '${account.chain}:${account.derivationPath}');
+        expect(crypto.exports.last.chain, account.chain);
+        expect(crypto.exports.last.path, account.derivationPath);
+        expect(crypto.exports.last.seedHex, _seedHex);
       }
     });
 
-    test('Ed25519 chains derive via the SLIP-10 path', () async {
+    test('Ed25519 chains export via seed→encoded FFI without raw privkey', () async {
       for (final account in [_solAccount, _suiAccount]) {
-        service.encodePrivateKey(account);
+        final encoded = service.encodePrivateKey(account);
 
-        expect(crypto.derives.last.ed25519, isTrue,
-            reason: '${account.chain} must use Ed25519');
-        expect(crypto.derives.last.path, account.derivationPath);
-        expect(crypto.encodes.last.chain, account.chain);
+        expect(encoded, '${account.chain}:${account.derivationPath}');
+        expect(crypto.exports.last.chain, account.chain);
+        expect(crypto.exports.last.path, account.derivationPath);
       }
-    });
-
-    test('the derived key is hex-encoded before encoding', () {
-      final encoded = service.encodePrivateKey(_ethAccount);
-
-      // 32 bytes of 0x11 → 64 hex chars, forwarded verbatim to the encoder.
-      expect(encoded, 'ethereum:${'11' * 32}');
     });
 
     test('returns null and derives nothing while locked', () {
       wallet.seedHexValue = null;
 
       expect(service.encodePrivateKey(_ethAccount), isNull);
-      expect(crypto.derives, isEmpty);
-      expect(crypto.encodes, isEmpty);
+      expect(crypto.exports, isEmpty);
     });
 
     test('returns null for an unknown chain', () {
@@ -186,7 +167,7 @@ void main() {
       );
 
       expect(service.encodePrivateKey(unknown), isNull);
-      expect(crypto.derives, isEmpty);
+      expect(crypto.exports, isEmpty);
     });
   });
 

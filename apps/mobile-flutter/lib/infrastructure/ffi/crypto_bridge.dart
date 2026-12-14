@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show Platform;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -121,41 +123,22 @@ class CryptoBridge {
   static final _FreeResultDart _freeResult = _lib
       .lookupFunction<_FreeResultC, _FreeResultDart>('free_ffi_result');
 
-  static final _Fn2Dart _deriveSecp = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('derive_secp256k1_private_key_ffi');
+  static final _Fn3Dart? _derivePubkeyForChain =
+      _tryLookupFn3('derive_public_key_for_chain_ffi');
 
-  static final _Fn2Dart _deriveSecpExtended = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('derive_secp256k1_extended_ffi');
+  static final _Fn3Dart? _deriveAccountByPath =
+      _tryLookupFn3('derive_account_by_path_ffi');
 
-  static final _Fn2Dart _deriveEd = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('derive_ed25519_private_key_ffi');
+  static final _Fn3Dart? _exportEncodedPrivkey =
+      _tryLookupFn3('export_encoded_private_key_ffi');
 
-  static final _Fn2Dart _signEthTx = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('sign_eth_transaction_ffi');
-
-  static final _Fn2Dart _signEthPersonal = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('sign_eth_personal_message_ffi');
-
-  static final _Fn3Dart _signEip712 = _lib
-      .lookupFunction<_Fn3C, _Fn3Dart>('sign_eth_eip712_ffi');
-
-  static final _Fn2Dart _signSol = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('sign_solana_message_ffi');
-
-  static final _Fn1Dart _ethAddrFromKey = _lib
-      .lookupFunction<_Fn1C, _Fn1Dart>('eth_address_from_private_key_ffi');
-
-  static final _Fn1Dart _solPubkey = _lib
-      .lookupFunction<_Fn1C, _Fn1Dart>('solana_public_key_bytes_ffi');
-
-  static final _Fn1Dart _ethPubkey = _lib
-      .lookupFunction<_Fn1C, _Fn1Dart>('eth_public_key_bytes_ffi');
-
-  static final _Fn2Dart _pubkeyForChain = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('public_key_for_chain');
-
-  static final _Fn2Dart _encodePrivkey = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('encode_private_key');
+  static _Fn3Dart? _tryLookupFn3(String symbol) {
+    try {
+      return _lib.lookupFunction<_Fn3C, _Fn3Dart>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
 
   static final _Fn2Dart _deriveEthAddr = _lib
       .lookupFunction<_Fn2C, _Fn2Dart>('derive_eth_address_ffi');
@@ -227,9 +210,6 @@ class CryptoBridge {
 
   static final _Fn2Dart _aeadDecWithKey = _lib
       .lookupFunction<_Fn2C, _Fn2Dart>('aead_decrypt_with_key');
-
-  static final _Fn2Dart _parseSignData = _lib
-      .lookupFunction<_Fn2C, _Fn2Dart>('parse_sign_data');
 
   // ── Internal helpers ───────────────────────────────────────────────
 
@@ -375,153 +355,94 @@ class CryptoBridge {
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  // Public API — Group 2: HD key derivation
+  // Public API — Safe public-key / account / PIN-gated export (T-034)
   // ═══════════════════════════════════════════════════════════════════
 
-  static Uint8List? deriveSecp256k1PrivateKey(String seedHex, String path) {
-    final s = _str(seedHex);
-    final p = _str(path);
-    try {
-      return _resultToOptionalBytes(_deriveSecp(s, p));
-    } finally {
-      calloc.free(s);
-      calloc.free(p);
-    }
-  }
-
-  static Uint8List? deriveSecp256k1Extended(String seedHex, String path) {
-    final s = _str(seedHex);
-    final p = _str(path);
-    try {
-      return _resultToOptionalBytes(_deriveSecpExtended(s, p));
-    } finally {
-      calloc.free(s);
-      calloc.free(p);
-    }
-  }
-
-  static Uint8List? deriveEd25519PrivateKey(String seedHex, String path) {
-    final s = _str(seedHex);
-    final p = _str(path);
-    try {
-      return _resultToOptionalBytes(_deriveEd(s, p));
-    } finally {
-      calloc.free(s);
-      calloc.free(p);
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Public API — Group 3: Signing
-  // ═══════════════════════════════════════════════════════════════════
-
-  static Uint8List? signEthTransaction(String privkeyHex, String rlpHex) {
-    final k = _str(privkeyHex);
-    final r = _str(rlpHex);
-    try {
-      return _resultToOptionalBytes(_signEthTx(k, r));
-    } finally {
-      calloc.free(k);
-      calloc.free(r);
-    }
-  }
-
-  static Uint8List? signEthPersonalMessage(String privkeyHex, String messageHex) {
-    final k = _str(privkeyHex);
-    final m = _str(messageHex);
-    try {
-      return _resultToOptionalBytes(_signEthPersonal(k, m));
-    } finally {
-      calloc.free(k);
-      calloc.free(m);
-    }
-  }
-
-  static Uint8List? signEthEIP712(String privkeyHex, String domainHashHex, String structHashHex) {
-    final k = _str(privkeyHex);
-    final d = _str(domainHashHex);
-    final s = _str(structHashHex);
-    try {
-      return _resultToOptionalBytes(_signEip712(k, d, s));
-    } finally {
-      calloc.free(k);
-      calloc.free(d);
-      calloc.free(s);
-    }
-  }
-
-  static Uint8List? signSolanaMessage(String privkeyHex, String messageHex) {
-    final k = _str(privkeyHex);
-    final m = _str(messageHex);
-    try {
-      return _resultToOptionalBytes(_signSol(k, m));
-    } finally {
-      calloc.free(k);
-      calloc.free(m);
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Public API — Group 4: Address from private key
-  // ═══════════════════════════════════════════════════════════════════
-
-  static String? ethAddressFromPrivateKey(String privkeyHex) {
-    final k = _str(privkeyHex);
-    try {
-      return _resultToOptionalStr(_ethAddrFromKey(k));
-    } finally {
-      calloc.free(k);
-    }
-  }
-
-  static Uint8List? ethPublicKeyBytes(String privkeyHex) {
-    final k = _str(privkeyHex);
-    try {
-      return _resultToOptionalBytes(_ethPubkey(k));
-    } finally {
-      calloc.free(k);
-    }
-  }
-
-  static Uint8List? solanaPublicKeyBytes(String privkeyHex) {
-    final k = _str(privkeyHex);
-    try {
-      return _resultToOptionalBytes(_solPubkey(k));
-    } finally {
-      calloc.free(k);
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Public API — Group 5b: Export (ADR-011) — real pubkey + key encoding
-  // ═══════════════════════════════════════════════════════════════════
-
-  /// The chain's **real** public key bytes.
-  ///
-  /// Ethereum/Tron → uncompressed 65B, Bitcoin → compressed 33B,
-  /// Solana/Sui → Ed25519 32B.
-  static Uint8List? publicKeyForChain(String chain, String privkeyHex) {
+  /// Derive the chain's **real** public key bytes directly from seed + path
+  /// without exposing raw private keys across FFI.
+  static Uint8List? derivePublicKeyForChain(
+      String chain, String seedHex, String path) {
+    final fn = _derivePubkeyForChain;
+    if (fn == null) return null;
     final c = _str(chain);
-    final k = _str(privkeyHex);
+    final s = _str(seedHex);
+    final p = _str(path);
     try {
-      return _resultToOptionalBytes(_pubkeyForChain(c, k));
+      return _resultToOptionalBytes(fn(c, s, p));
     } finally {
       calloc.free(c);
-      calloc.free(k);
+      calloc.free(s);
+      calloc.free(p);
     }
   }
 
-  /// The chain's **importable** private-key encoding
-  /// (ETH `0x`hex / BTC WIF / SOL base58 / Tron hex / Sui `suiprivkey`).
-  static String? encodePrivateKey(String chain, String privkeyHex) {
+  /// Stateless `{address, publicKey}` derivation for a single `(chain, path)`.
+  static (String, String)? deriveAccountByPath(
+      String chain, String seedHex, String path) {
+    final fn = _deriveAccountByPath;
+    if (fn == null) return null;
     final c = _str(chain);
-    final k = _str(privkeyHex);
+    final s = _str(seedHex);
+    final p = _str(path);
     try {
-      return _resultToOptionalStr(_encodePrivkey(c, k));
+      final json = _resultToOptionalStr(fn(c, s, p));
+      if (json == null || json.isEmpty) return null;
+      final map = jsonDecode(json);
+      if (map is! Map<String, dynamic>) return null;
+      final address = map['address'];
+      final publicKey = map['public_key'];
+      if (address is! String || address.isEmpty || publicKey is! String) {
+        return null;
+      }
+      return (address, publicKey);
+    } catch (_) {
+      return null;
     } finally {
       calloc.free(c);
-      calloc.free(k);
+      calloc.free(s);
+      calloc.free(p);
     }
+  }
+
+  /// PIN-gated private key export (ADR-011 §3 / T-034): derives and encodes
+  /// inside Rust, returning only the chain-specific importable string.
+  static String? exportEncodedPrivateKey(
+      String chain, String seedHex, String path) {
+    final fn = _exportEncodedPrivkey;
+    if (fn == null) return null;
+    final c = _str(chain);
+    final s = _str(seedHex);
+    final p = _str(path);
+    try {
+      return _resultToOptionalStr(fn(c, s, p));
+    } finally {
+      calloc.free(c);
+      calloc.free(s);
+      calloc.free(p);
+    }
+  }
+
+  /// Off-main-isolate batch account derivation via `Isolate.run` (T-034).
+  static Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) {
+    return Isolate.run(() {
+      if (_deriveAccountByPath == null) return null;
+      final out = <Map<String, String>>[];
+      for (final (chain, path) in targets) {
+        final pair = deriveAccountByPath(chain, seedHex, path);
+        if (pair != null) {
+          out.add({
+            'chain': chain,
+            'path': path,
+            'address': pair.$1,
+            'publicKey': pair.$2,
+          });
+        }
+      }
+      return out;
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -639,21 +560,6 @@ class CryptoBridge {
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  // Public API — Group 6b: APDU signing data parser
-  // ═══════════════════════════════════════════════════════════════════
-
-  static String? parseSignData(String chain, String payloadHex) {
-    final c = _str(chain);
-    final p = _str(payloadHex);
-    try {
-      return _resultToOptionalStr(_parseSignData(c, p));
-    } finally {
-      calloc.free(c);
-      calloc.free(p);
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════════════════
   // Public API — Group 7: PIN auth + mnemonic encryption
   // ═══════════════════════════════════════════════════════════════════
 
@@ -668,6 +574,12 @@ class CryptoBridge {
     }
   }
 
+  /// Runs 100k-round PBKDF2 off the UI main isolate (T-034).
+  static Future<String?> pbkdf2DeriveAsync(
+      String pin, String saltHex, int keyLen) {
+    return Isolate.run(() => pbkdf2Derive(pin, saltHex, keyLen));
+  }
+
   static String? mnemonicToSeed(String mnemonic, {String passphrase = ''}) {
     final m = _str(mnemonic);
     final pp = _str(passphrase);
@@ -677,6 +589,12 @@ class CryptoBridge {
       calloc.free(m);
       calloc.free(pp);
     }
+  }
+
+  /// Runs BIP-39 seed derivation off the UI main isolate (T-034).
+  static Future<String?> mnemonicToSeedAsync(String mnemonic,
+      {String passphrase = ''}) {
+    return Isolate.run(() => mnemonicToSeed(mnemonic, passphrase: passphrase));
   }
 
   static String? chacha20Encrypt(String plaintext, String pin, String saltHex) {

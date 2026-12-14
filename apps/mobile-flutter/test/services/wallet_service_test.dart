@@ -172,7 +172,7 @@ class MockPinAuthService implements IPinAuthService {
 }
 
 /// Configurable mock of [IMnemonicService].
-class MockMnemonicService implements IMnemonicService {
+class MockMnemonicService extends IMnemonicService {
   // ── Configurable return values ───────────────────────────────────────
 
   String mnemonicToSeedHexResult = '';

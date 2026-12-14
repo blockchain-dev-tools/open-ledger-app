@@ -84,7 +84,7 @@ class PinBiz {
     if (salt == null || salt.isEmpty) {
       throw StateError('Device salt missing — no wallet has been set up.');
     }
-    final key = _crypto.pbkdf2Derive(pin, salt, 32);
+    final key = await _crypto.pbkdf2DeriveAsync(pin, salt, 32);
     if (key == null) {
       throw StateError(
         'PBKDF2 derivation failed (pin=${pin.length} chars, '

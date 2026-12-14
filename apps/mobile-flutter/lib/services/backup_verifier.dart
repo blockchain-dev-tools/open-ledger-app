@@ -1,4 +1,5 @@
 import '../core/interfaces/backup_verifier.dart';
+import '../core/interfaces/chain_host_service.dart';
 import '../core/interfaces/crypto_service.dart';
 import '../core/interfaces/wallet_service.dart';
 import '../core/models/vault.dart';
@@ -6,11 +7,10 @@ import '../core/models/wallet_accounts.dart';
 
 /// Verifies retyped secrets against the active vault (ADR-011 §5).
 ///
-/// Thin composition over [IWalletService] (the live session: mnemonic,
-/// passphrase, stored `enigmaLanguage`, accounts) and [ICryptoService] (BIP-39
-/// seed + ETH address, Enigma re-derivation). It holds no state — every call
-/// reads the *current* session, so a vault switch or a lock is reflected at
-/// once.
+/// Thin composition over [IWalletService] (the live session: active vault,
+/// stored `enigmaLanguage`, accounts), [IChainHostService] (Rust-held session
+/// secrets, so Dart does not need to keep plaintext mnemonic/passphrase), and
+/// [ICryptoService] (fallback when running without native ChainHost).
 ///
 /// **Baseline**: the vault's **ETH** account (address + derivation path). The
 /// mnemonic and passphrase paths recompute that address and compare; the
@@ -20,8 +20,13 @@ import '../core/models/wallet_accounts.dart';
 class BackupVerifier implements IBackupVerifier {
   final IWalletService _wallet;
   final ICryptoService _crypto;
+  final IChainHostService? _chainHost;
 
-  BackupVerifier({required this._wallet, required this._crypto});
+  BackupVerifier({
+    required this._wallet,
+    required this._crypto,
+    this._chainHost,
+  });
 
   @override
   bool get isEnigma => _wallet.activeVault?.source == VaultSource.enigma;
@@ -29,10 +34,16 @@ class BackupVerifier implements IBackupVerifier {
   @override
   bool get hasPassphrase => _wallet.activeVault?.passphraseEncrypted != null;
 
+  bool get _hasHost => _chainHost != null && _chainHost.isAvailable;
+
   /// The comparison baseline: the active vault's Ethereum account, or `null`
   /// while locked or when the vault has no ETH account.
   ChainAccount? get _ethAccount {
-    if (_wallet.mnemonic == null) return null;
+    if (_hasHost) {
+      if (!_wallet.isUnlocked) return null;
+    } else if (_wallet.mnemonic == null) {
+      return null;
+    }
     final accounts = _wallet.getAccounts()?.accounts;
     if (accounts == null) return null;
     return accounts.where((a) => a.chain == 'ethereum').firstOrNull;
@@ -45,7 +56,19 @@ class BackupVerifier implements IBackupVerifier {
       if (baseline == null) return VerifyResult.unavailable;
 
       final normalized = mnemonic.trim().replaceAll(RegExp(r'\s+'), ' ');
-      if (normalized.isEmpty || !_crypto.validateMnemonic(normalized)) {
+      if (normalized.isEmpty) return VerifyResult.mismatch;
+
+      if (_hasHost) {
+        final fromHost = _chainHost!.verifyBackup(
+          mode: 'mnemonic',
+          inputA: normalized,
+          inputB: baseline.derivationPath,
+          expected: baseline.address,
+        );
+        if (fromHost != null) return _parseHostStatus(fromHost);
+      }
+
+      if (!_crypto.validateMnemonic(normalized)) {
         return VerifyResult.mismatch;
       }
       final seed = _crypto.mnemonicToSeed(
@@ -62,10 +85,20 @@ class BackupVerifier implements IBackupVerifier {
   Future<VerifyResult> verifyPassphrase(String passphrase) async {
     try {
       final baseline = _ethAccount;
-      final mnemonic = _wallet.mnemonic;
-      if (baseline == null || mnemonic == null) {
-        return VerifyResult.unavailable;
+      if (baseline == null) return VerifyResult.unavailable;
+
+      if (_hasHost) {
+        final fromHost = _chainHost!.verifyBackup(
+          mode: 'passphrase',
+          inputA: passphrase,
+          inputB: baseline.derivationPath,
+          expected: baseline.address,
+        );
+        if (fromHost != null) return _parseHostStatus(fromHost);
       }
+
+      final mnemonic = _wallet.mnemonic;
+      if (mnemonic == null) return VerifyResult.unavailable;
       final seed = _crypto.mnemonicToSeed(mnemonic, passphrase: passphrase);
       return _compareAddress(seed, baseline);
     } catch (_) {
@@ -80,10 +113,7 @@ class BackupVerifier implements IBackupVerifier {
       // can render a single unavailable state (ADR-011 §5).
       if (_ethAccount == null) return VerifyResult.unavailable;
       final vault = _wallet.activeVault;
-      final mnemonic = _wallet.mnemonic;
-      if (vault == null || mnemonic == null) {
-        return VerifyResult.unavailable;
-      }
+      if (vault == null) return VerifyResult.unavailable;
 
       final derived = _crypto.enigmaDeriveMnemonic(
         riddle.trim(),
@@ -92,12 +122,30 @@ class BackupVerifier implements IBackupVerifier {
       );
       if (derived == null) return VerifyResult.unavailable;
 
+      if (_hasHost) {
+        final fromHost = _chainHost!.verifyBackup(
+          mode: 'enigma',
+          inputA: derived,
+        );
+        if (fromHost != null) return _parseHostStatus(fromHost);
+      }
+
+      final mnemonic = _wallet.mnemonic;
+      if (mnemonic == null) return VerifyResult.unavailable;
       return _sameWords(derived, mnemonic)
           ? VerifyResult.match
           : VerifyResult.mismatch;
     } catch (_) {
       return VerifyResult.unavailable;
     }
+  }
+
+  static VerifyResult _parseHostStatus(String status) {
+    return switch (status) {
+      'match' => VerifyResult.match,
+      'mismatch' => VerifyResult.mismatch,
+      _ => VerifyResult.unavailable,
+    };
   }
 
   /// Recompute [baseline]'s address from [seed] and compare it.

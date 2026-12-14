@@ -207,4 +207,38 @@ void main() {
       expect(ChainHostBridge().listApps(), isEmpty);
     });
   });
+
+  group('mode L2', () {
+    test('loads the seven packaged chains, ethereum first', () {
+      expect(ChainHostBridge.wasmChains, const [
+        'ethereum',
+        'bitcoin',
+        'solana',
+        'tron',
+        'sui',
+        'near',
+        'ton',
+      ]);
+      // The Rust host opens the first registered module; it must stay the
+      // same module `chain_host_new` opens.
+      expect(ChainHostBridge.wasmChains.first, 'ethereum');
+      expect(ChainHostBridge.wasmAssetFor('ethereum'),
+          'assets/wasm/chain_wasm_ethereum.wasm');
+    });
+
+    test('defaults to the native host', () {
+      expect(ChainHostBridge.chainHostMode, 'native');
+      expect(ChainHostBridge().isWasmMode, isFalse);
+    });
+
+    test('degrades to native without a native library or L2 symbols', () async {
+      final bridge = ChainHostBridge();
+
+      expect(await bridge.loadWasmModules(), isFalse);
+      expect(bridge.isWasmMode, isFalse);
+      expect(bridge.listApps(), isEmpty);
+      // Optional `chain_host_switch_vault` degrades to a silent no-op.
+      expect(() => bridge.switchVault('vault-1'), returnsNormally);
+    });
+  });
 }

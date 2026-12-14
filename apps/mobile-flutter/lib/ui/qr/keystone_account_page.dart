@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../core/interfaces/chain_host_service.dart';
 import '../../core/interfaces/ur_codec.dart';
 import '../../core/models/ur_qr.dart';
 import '../../generated/l10n/app_localizations.dart';
@@ -20,7 +21,11 @@ import '../widgets/common/qr_display_card.dart';
 class KeystoneAccountPage extends StatefulWidget {
   final IUrCodec codec;
 
-  /// 本机钱包当前解锁的 seed —— 主机从二维码派生出的账户必须与本机一致。
+  /// Optional Rust chain host: when available, encodes account QR directly
+  /// from the Rust-held seed without Dart holding plaintext `seedHex` (T-034).
+  final IChainHostService? chainHost;
+
+  /// 本机钱包当前解锁的 seed —— 仅在无 [chainHost] 时的回退/测试路径使用。
   final String seedHex;
 
   final int initialIndex;
@@ -28,7 +33,8 @@ class KeystoneAccountPage extends StatefulWidget {
   const KeystoneAccountPage({
     super.key,
     required this.codec,
-    required this.seedHex,
+    this.chainHost,
+    this.seedHex = '',
     this.initialIndex = 0,
   });
 
@@ -77,13 +83,22 @@ class _KeystoneAccountPageState extends State<KeystoneAccountPage> {
       _frameIndex = 0;
     });
     try {
-      final export = widget.codec.encodeAccount(
-        seedHex: widget.seedHex,
-        path: _pathFor(_index),
-        count: _pageSize,
-        accountLevel: _accountLevel,
-        fragmentLength: _fragmentLength,
-      );
+      final host = widget.chainHost;
+      final export = (host != null && host.isAvailable
+              ? host.encodeCryptoAccount(
+                  path: _pathFor(_index),
+                  count: _pageSize,
+                  accountLevel: _accountLevel,
+                  fragmentLength: _fragmentLength,
+                )
+              : null) ??
+          widget.codec.encodeAccount(
+            seedHex: widget.seedHex,
+            path: _pathFor(_index),
+            count: _pageSize,
+            accountLevel: _accountLevel,
+            fragmentLength: _fragmentLength,
+          );
       setState(() {
         _frames = export.frames;
         _addresses = export.addresses;

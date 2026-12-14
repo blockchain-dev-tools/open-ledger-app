@@ -99,6 +99,11 @@ class _OpenLedgerAppAppState extends State<OpenLedgerAppApp>
     // Load persisted settings.
     await _appState.loadSettings();
 
+    // Mode L2: register the packaged chain modules before any wallet/BLE work
+    // so the first APDU already targets the WASM host. No-op unless the build
+    // set CHAIN_HOST_MODE; failures fall back to the native modules.
+    await _appState.initializeChainHost();
+
     // Build the dependency chain:
     //   Storage → VaultRepositoryImpl (migrates legacy single-wallet data)
     //   ICryptoService (CryptoServiceAdapter)
@@ -112,7 +117,9 @@ class _OpenLedgerAppAppState extends State<OpenLedgerAppApp>
     await LegacyWalletMigration(storage).run();
     final crypto = const CryptoServiceAdapter();
     final vaultRepo = VaultRepositoryImpl(storage);
-    _appState.attachHistoryRepository(HistoryRepositoryImpl(storage, crypto));
+    _appState.attachHistoryRepository(
+      HistoryRepositoryImpl(storage, crypto, chainHost: _appState.chainHost),
+    );
 
     final pinAuthService = PinAuthService(crypto: crypto, repo: vaultRepo);
     final accountService =
@@ -125,6 +132,7 @@ class _OpenLedgerAppAppState extends State<OpenLedgerAppApp>
       accountService: accountService,
       mnemonicService: mnemonicService,
       repo: vaultRepo,
+      chainHost: _appState.chainHost,
     );
 
     await _appState.resolveWallet(walletService);

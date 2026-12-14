@@ -168,37 +168,6 @@ pub unsafe extern "C" fn ur_parse_eth_sign_request(cbor_hex_ptr: *const c_char) 
     ))
 }
 
-/// 用 seed 在请求路径上签名。地址不匹配时返回错误，绝不签名。
-#[no_mangle]
-pub unsafe extern "C" fn ur_sign_eth_request(
-    cbor_hex_ptr: *const c_char,
-    seed_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let request = match parse_request(cbor_hex_ptr) {
-        Ok(request) => request,
-        Err(result) => return result,
-    };
-    let mut seed = match cstr_to_hex(seed_hex_ptr) {
-        Some(seed) => seed,
-        None => return err_json("invalid seed hex"),
-    };
-    let outcome = request.sign(&seed);
-    seed.zeroize();
-    match outcome {
-        Ok(signed) => {
-            let request_id = request.request_id.unwrap_or([0u8; 16]);
-            ok_json(format!(
-                "{{\"requestId\":{},\"signatureHex\":{},\"address\":{},\"addressMatches\":{}}}",
-                json_string(&hex::encode(request_id)),
-                json_string(&hex::encode(signed.signature)),
-                json_string(&address_hex(&signed.address)),
-                signed.address_matches,
-            ))
-        }
-        Err(error) => FfiResult::from_chain_error(error).into_ptr(),
-    }
-}
-
 // ── 回显编码 ─────────────────────────────────────────────────────────
 
 /// 把 65 字节签名包成 `eth-signature` 帧。`fragment_len == 0` → 单帧。

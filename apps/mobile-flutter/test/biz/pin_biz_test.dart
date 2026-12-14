@@ -31,13 +31,33 @@ import 'package:open_ledger_app/infrastructure/persistence/in_memory_storage.dar
 /// slot probing, depth selection, attempt counting — is exercised for real.
 class _MockCryptoService implements ICryptoService {
 
-  // ── Export (ADR-011) — inert: these fakes never export a real key ────
+  // ── Export & Async (T-034) — inert ──────────────────────────────────
 
   @override
-  Uint8List? publicKeyForChain(String chain, String privkeyHex) => null;
+  Uint8List? derivePublicKeyForChain(
+          String chain, String seedHex, String path) =>
+      null;
 
   @override
-  String? encodePrivateKey(String chain, String privkeyHex) => null;
+  String? exportEncodedPrivateKey(String chain, String seedHex, String path) =>
+      null;
+
+  @override
+  Future<List<Map<String, String>>?> deriveAccountsBatchAsync(
+    String seedHex,
+    List<(String, String)> targets,
+  ) async =>
+      null;
+
+  @override
+  Future<String?> pbkdf2DeriveAsync(
+          String pin, String saltHex, int keyLen) async =>
+      pbkdf2Derive(pin, saltHex, keyLen);
+
+  @override
+  Future<String?> mnemonicToSeedAsync(String mnemonic,
+          {String passphrase = ''}) async =>
+      throw UnimplementedError();
 
   /// Override the master key some PIN derives (default `k:<pin>`).
   final Map<String, String> masterKeys = {};
@@ -102,16 +122,6 @@ class _MockCryptoService implements ICryptoService {
   @override String reencodeMnemonic(String m) => throw UnimplementedError();
   @override String? generateMnemonicLang({int strength = 128, required int language}) => throw UnimplementedError();
   @override bool validateMnemonicLang(String m, int l) => throw UnimplementedError();
-  @override Uint8List? deriveSecp256k1PrivateKey(String s, String p) => throw UnimplementedError();
-  @override Uint8List? deriveSecp256k1Extended(String s, String p) => throw UnimplementedError();
-  @override Uint8List? deriveEd25519PrivateKey(String s, String p) => throw UnimplementedError();
-  @override Uint8List? signEthTransaction(String k, String r) => throw UnimplementedError();
-  @override Uint8List? signEthPersonalMessage(String k, String m) => throw UnimplementedError();
-  @override Uint8List? signEthEIP712(String k, String d, String s) => throw UnimplementedError();
-  @override Uint8List? signSolanaMessage(String k, String m) => throw UnimplementedError();
-  @override String? ethAddressFromPrivateKey(String k) => throw UnimplementedError();
-  @override Uint8List? ethPublicKeyBytes(String k) => throw UnimplementedError();
-  @override Uint8List? solanaPublicKeyBytes(String k) => throw UnimplementedError();
   @override String? deriveEthAddress(String s, String p) => throw UnimplementedError();
   @override String? deriveSolAddress(String s, String p) => throw UnimplementedError();
   @override String? deriveBtcAddress(String s, String p) => throw UnimplementedError();
@@ -125,7 +135,6 @@ class _MockCryptoService implements ICryptoService {
   @override String? enigmaDeriveMnemonic(String r, String s, int l) => throw UnimplementedError();
   @override String? enigmaEntropyHex(String r, String s, int l) => throw UnimplementedError();
   @override String? mnemonicFromEntropy(String e, int l) => throw UnimplementedError();
-  @override String? parseSignData(String c, String p) => throw UnimplementedError();
   @override String? mnemonicToSeed(String m, {String passphrase = ''}) => throw UnimplementedError();
   @override Uint8List hexToBytes(String h) => throw UnimplementedError();
   @override bool constantTimeEquals(String a, String b) => a == b;

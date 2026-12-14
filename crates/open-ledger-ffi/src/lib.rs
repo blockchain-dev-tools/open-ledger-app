@@ -7,6 +7,8 @@ pub mod types;
 /// Keystone QR 通道（BC-UR）。一期只承载 ETH，故跟 `eth` feature 一起开关。
 #[cfg(feature = "eth")]
 pub mod ur;
+#[cfg(all(test, feature = "wasm", feature = "all"))]
+mod wasm_differential;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -137,36 +139,123 @@ pub unsafe extern "C" fn mnemonic_from_entropy(entropy_hex_ptr: *const c_char, l
     result_str_to_ffi(open_ledger_biz::enigma::mnemonic_from_entropy(entropy, lang))
 }
 
-// ── HD key derivation ────────────────────────────────────────────────
+// ── Safe public-key / account / PIN-gated export derivation ───────────
+//
+// Legacy raw-private-key derivation (`derive_*_private_key_ffi`,
+// `derive_secp256k1_extended_ffi`), raw-key signing (`sign_eth_*_ffi`,
+// `sign_solana_message_ffi`), raw-key pubkey/address helpers, and
+// `parse_sign_data` have been removed (T-034). Private keys never cross
+// the FFI boundary as raw bytes: signing goes through `ChainHost`
+// (`HostKeyService`), account derivation returns only `{address, public_key}`,
+// and PIN-gated QR export returns only the chain-encoded export string.
 
-#[cfg(any(feature = "eth", feature = "btc", feature = "tron"))]
+pub(crate) fn derive_public_key_for_chain_from_seed(
+    chain: &str,
+    seed: &[u8],
+    path: &str,
+) -> open_ledger_biz::errors::Result<Vec<u8>> {
+    let privkey = match chain {
+        "ethereum" | "bitcoin" | "tron" => {
+            zeroize::Zeroizing::new(open_ledger_biz::hdkey::derive_secp256k1_private_key(seed, path)?)
+        }
+        "solana" | "sui" | "near" | "ton" => {
+            zeroize::Zeroizing::new(open_ledger_biz::hdkey::derive_ed25519_private_key(seed, path)?)
+        }
+        other => {
+            return Err(open_ledger_biz::errors::ChainError::InvalidPrivateKey(
+                format!("unknown chain '{other}'"),
+            ));
+        }
+    };
+    open_ledger_biz::export::public_key_for_chain(chain, privkey.as_slice())
+}
+
+pub(crate) fn derive_account_by_path_from_seed(
+    chain: &str,
+    seed: &[u8],
+    path: &str,
+) -> open_ledger_biz::errors::Result<(String, Vec<u8>)> {
+    let pubkey = derive_public_key_for_chain_from_seed(chain, seed, path)?;
+    let address = match chain {
+        "ethereum" => open_ledger_biz::eth::derive_address(seed, path)?,
+        "bitcoin" => open_ledger_biz::btc::derive_address(seed, path)?,
+        "tron" => open_ledger_biz::tron::derive_address(seed, path)?,
+        "solana" => open_ledger_biz::solana::derive_address(seed, path)?,
+        "sui" => open_ledger_biz::sui::derive_address(seed, path)?,
+        "near" => open_ledger_biz::near::derive_address(seed, path)?,
+        "ton" => open_ledger_biz::ton::derive_address(seed, path)?,
+        other => {
+            return Err(open_ledger_biz::errors::ChainError::InvalidPrivateKey(
+                format!("unknown chain '{other}'"),
+            ));
+        }
+    };
+    Ok((address, pubkey))
+}
+
+pub(crate) fn export_encoded_private_key_from_seed(
+    chain: &str,
+    seed: &[u8],
+    path: &str,
+) -> open_ledger_biz::errors::Result<String> {
+    let privkey = match chain {
+        "ethereum" | "bitcoin" | "tron" => {
+            zeroize::Zeroizing::new(open_ledger_biz::hdkey::derive_secp256k1_private_key(seed, path)?)
+        }
+        "solana" | "sui" => {
+            zeroize::Zeroizing::new(open_ledger_biz::hdkey::derive_ed25519_private_key(seed, path)?)
+        }
+        "near" | "ton" => {
+            return Err(open_ledger_biz::errors::ChainError::InvalidPrivateKey(
+                "private key export not supported for chain".into(),
+            ));
+        }
+        other => {
+            return Err(open_ledger_biz::errors::ChainError::InvalidPrivateKey(
+                format!("unknown chain '{other}'"),
+            ));
+        }
+    };
+    open_ledger_biz::export::encode_private_key(chain, privkey.as_slice())
+}
+
+/// `chain` + `seed_hex` + `path` → 该链**真公钥**字节（hex 回传）。
+///
+/// 派生的私钥留在 Rust 侧 `Zeroizing` 缓冲区中，永不跨 FFI 返回给 Dart。
 #[no_mangle]
-pub unsafe extern "C" fn derive_secp256k1_private_key_ffi(
-    seed_hex_ptr: *const c_char, path_ptr: *const c_char,
+pub unsafe extern "C" fn derive_public_key_for_chain_ffi(
+    chain_ptr: *const c_char,
+    seed_hex_ptr: *const c_char,
+    path_ptr: *const c_char,
 ) -> *mut FfiResult {
+    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
     let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
     let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::hdkey::derive_secp256k1_private_key(&seed, path));
+    let result = result_to_ffi(derive_public_key_for_chain_from_seed(chain, &seed, path));
     seed.zeroize();
     result
 }
 
-#[cfg(any(feature = "eth", feature = "btc", feature = "tron"))]
+/// `chain` + `seed_hex` + `path` → `{"address":"…","public_key":"<hex>"}` JSON。
+///
+/// 无状态入口，供 Flutter 后台 `Isolate.run` 批量派生默认账户时调用，私钥在 Rust 内零化。
 #[no_mangle]
-pub unsafe extern "C" fn derive_secp256k1_extended_ffi(
-    seed_hex_ptr: *const c_char, path_ptr: *const c_char,
+pub unsafe extern "C" fn derive_account_by_path_ffi(
+    chain_ptr: *const c_char,
+    seed_hex_ptr: *const c_char,
+    path_ptr: *const c_char,
 ) -> *mut FfiResult {
+    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
     let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
     let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
-    // 64 bytes: private_key[32] || chain_code[32]. The chain code is a BIP-32
-    // CKDpriv output a Ledger host needs to rebuild an xpub (GET_PUBLIC_KEY,
-    // P2=0x01); it is not recoverable from the private key alone.
-    let result = match open_ledger_biz::hdkey::derive_secp256k1_extended(&seed, path) {
-        Ok((private_key, chain_code)) => {
-            let mut out = Vec::with_capacity(64);
-            out.extend_from_slice(&private_key);
-            out.extend_from_slice(&chain_code);
-            FfiResult::ok_hex(&out).into_ptr()
+    let result = match derive_account_by_path_from_seed(chain, &seed, path) {
+        Ok((address, pubkey)) => {
+            let json = format!(
+                "{{\"address\":\"{}\",\"public_key\":\"{}\"}}",
+                chain_host::json_escape_str(&address),
+                hex::encode(pubkey),
+            );
+            FfiResult::ok(json).into_ptr()
         }
         Err(e) => FfiResult::from_chain_error(e).into_ptr(),
     };
@@ -174,121 +263,20 @@ pub unsafe extern "C" fn derive_secp256k1_extended_ffi(
     result
 }
 
-#[cfg(feature = "eth")]
+/// 受控 PIN 门控私钥导出（ADR-011 §3）：`chain` + `seed_hex` + `path` → 该链可导入私钥字符串。
+///
+/// 原始私钥仅在 Rust 侧派生并零化，不暴露裸私钥派生接口。
 #[no_mangle]
-pub unsafe extern "C" fn eth_public_key_bytes_ffi(private_key_hex_ptr: *const c_char) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(private_key_hex_ptr) { Some(v) => v, None => return null_err() };
-    let result = result_to_ffi(open_ledger_crypto::secp256k1::public_key_bytes(&privkey, false).map_err(Into::into));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(any(feature = "sol", feature = "sui"))]
-#[no_mangle]
-pub unsafe extern "C" fn derive_ed25519_private_key_ffi(
-    seed_hex_ptr: *const c_char, path_ptr: *const c_char,
+pub unsafe extern "C" fn export_encoded_private_key_ffi(
+    chain_ptr: *const c_char,
+    seed_hex_ptr: *const c_char,
+    path_ptr: *const c_char,
 ) -> *mut FfiResult {
+    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
     let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
     let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::hdkey::derive_ed25519_private_key(&seed, path));
+    let result = result_str_to_ffi(export_encoded_private_key_from_seed(chain, &seed, path));
     seed.zeroize();
-    result
-}
-
-// ── Export: chain-specific public key / private key encoding (ADR-011) ─
-
-/// `chain` + 32B 私钥 hex → 该链**真公钥**字节（hex 回传）。
-///
-/// 替代历史上被误用为「公钥」的私钥 hex 字段（ADR-011 §4）。
-#[no_mangle]
-pub unsafe extern "C" fn public_key_for_chain(
-    chain_ptr: *const c_char, privkey_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let result = result_to_ffi(open_ledger_biz::export::public_key_for_chain(chain, &privkey));
-    privkey.zeroize();
-    result
-}
-
-/// `chain` + 32B 私钥 hex → 该链**可导入**的私钥字符串（WIF / base58 / bech32 / hex）。
-#[no_mangle]
-pub unsafe extern "C" fn encode_private_key(
-    chain_ptr: *const c_char, privkey_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let result = result_str_to_ffi(open_ledger_biz::export::encode_private_key(chain, &privkey));
-    privkey.zeroize();
-    result
-}
-
-// ── Signing ───────────────────────────────────────────────────────────
-
-#[cfg(feature = "eth")]
-#[no_mangle]
-pub unsafe extern "C" fn sign_eth_transaction_ffi(
-    privkey_hex_ptr: *const c_char, rlp_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let rlp = match cstr_to_hex(rlp_hex_ptr) { Some(v) => v, None => { privkey.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::eth::sign_transaction(&privkey, &rlp));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(feature = "eth")]
-#[no_mangle]
-pub unsafe extern "C" fn sign_eth_personal_message_ffi(
-    privkey_hex_ptr: *const c_char, message_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let message = match cstr_to_hex(message_hex_ptr) { Some(v) => v, None => { privkey.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::eth::sign_personal_message(&privkey, &message));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(feature = "eth")]
-#[no_mangle]
-pub unsafe extern "C" fn sign_eth_eip712_ffi(
-    privkey_hex_ptr: *const c_char, domain_hash_hex_ptr: *const c_char, struct_hash_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let domain_hash = match cstr_to_hex(domain_hash_hex_ptr) { Some(v) => v, None => { privkey.zeroize(); return null_err(); } };
-    let struct_hash = match cstr_to_hex(struct_hash_hex_ptr) { Some(v) => v, None => { privkey.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::eth::sign_eip712(&privkey, &domain_hash, &struct_hash));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(feature = "sol")]
-#[no_mangle]
-pub unsafe extern "C" fn sign_solana_message_ffi(
-    privkey_hex_ptr: *const c_char, message_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let message = match cstr_to_hex(message_hex_ptr) { Some(v) => v, None => { privkey.zeroize(); return null_err(); } };
-    let result = result_to_ffi(open_ledger_biz::solana::sign_message(&privkey, &message));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(feature = "eth")]
-#[no_mangle]
-pub unsafe extern "C" fn eth_address_from_private_key_ffi(privkey_hex_ptr: *const c_char) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let result = result_str_to_ffi(open_ledger_biz::eth::address_from_private_key(&privkey));
-    privkey.zeroize();
-    result
-}
-
-#[cfg(feature = "sol")]
-#[no_mangle]
-pub unsafe extern "C" fn solana_public_key_bytes_ffi(privkey_hex_ptr: *const c_char) -> *mut FfiResult {
-    let mut privkey = match cstr_to_hex(privkey_hex_ptr) { Some(v) => v, None => return null_err() };
-    let result = result_to_ffi(open_ledger_biz::solana::public_key_bytes(&privkey));
-    privkey.zeroize();
     result
 }
 
@@ -297,57 +285,71 @@ pub unsafe extern "C" fn solana_public_key_bytes_ffi(privkey_hex_ptr: *const c_c
 #[cfg(feature = "eth")]
 #[no_mangle]
 pub unsafe extern "C" fn derive_eth_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::eth::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::eth::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 #[cfg(feature = "sol")]
 #[no_mangle]
 pub unsafe extern "C" fn derive_sol_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::solana::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::solana::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 #[cfg(feature = "btc")]
 #[no_mangle]
 pub unsafe extern "C" fn derive_btc_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::btc::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::btc::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 #[cfg(feature = "tron")]
 #[no_mangle]
 pub unsafe extern "C" fn derive_tron_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::tron::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::tron::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 #[cfg(feature = "sui")]
 #[no_mangle]
 pub unsafe extern "C" fn derive_sui_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::sui::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::sui::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 /// NEAR 隐式账户地址 = ed25519 公钥的 64 位 hex。
 #[no_mangle]
 pub unsafe extern "C" fn derive_near_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::near::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::near::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 /// TON Wallet v4r2 地址（基础链上，bounceable）。
 #[no_mangle]
 pub unsafe extern "C" fn derive_ton_address_ffi(seed_hex_ptr: *const c_char, path_ptr: *const c_char) -> *mut FfiResult {
-    let seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
-    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::ton::derive_address(&seed, path))
+    let mut seed = match cstr_to_hex(seed_hex_ptr) { Some(v) => v, None => return null_err() };
+    let path = match cstr_to_str(path_ptr) { Some(s) => s, None => { seed.zeroize(); return null_err(); } };
+    let result = result_str_to_ffi(open_ledger_biz::ton::derive_address(&seed, path));
+    seed.zeroize();
+    result
 }
 
 // ── BTC/address utilities ───────────────────────────────────────────
@@ -526,16 +528,6 @@ pub unsafe extern "C" fn history_decrypt(
         },
         Err(e) => FfiResult::from_chain_error(open_ledger_biz::errors::ChainError::CryptoError(e)).into_ptr(),
     }
-}
-
-// ── APDU parser ─────────────────────────────────────────────────────
-#[no_mangle]
-pub unsafe extern "C" fn parse_sign_data(
-    chain_ptr: *const c_char, payload_hex_ptr: *const c_char,
-) -> *mut FfiResult {
-    let chain = match cstr_to_str(chain_ptr) { Some(s) => s, None => return null_err() };
-    let payload_hex = match cstr_to_str(payload_hex_ptr) { Some(s) => s, None => return null_err() };
-    result_str_to_ffi(open_ledger_biz::parser::parse_sign_data(chain, payload_hex))
 }
 
 // ── Memory ──────────────────────────────────────────────────────────

@@ -3,9 +3,11 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show AssetBundle, rootBundle;
 
 import '../../core/interfaces/chain_host_service.dart';
 import '../../core/models/chain_host_reply.dart';
+import '../../core/models/ur_qr.dart';
 import 'crypto_bridge.dart';
 
 // ── C signatures (see crates/open-ledger-ffi/src/chain_host.rs) ───────────
@@ -13,11 +15,35 @@ import 'crypto_bridge.dart';
 typedef _NewHostC = Pointer<Void> Function();
 typedef _NewHostDart = Pointer<Void> Function();
 
+/// Mode L2: empty host plus one call per packaged `.wasm` chain module.
+typedef _NewHostEmptyC = Pointer<Void> Function();
+typedef _NewHostEmptyDart = Pointer<Void> Function();
+
+typedef _LoadWasmC = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Uint8>, UintPtr);
+typedef _LoadWasmDart = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Uint8>, int);
+
 typedef _FreeHostC = Void Function(Pointer<Void>);
 typedef _FreeHostDart = void Function(Pointer<Void>);
 
 typedef _HostStringC = Pointer<FfiResult> Function(Pointer<Void>, Pointer<Utf8>);
 typedef _HostStringDart = Pointer<FfiResult> Function(Pointer<Void>, Pointer<Utf8>);
+
+typedef _HostString2C = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _HostString2Dart = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _HostString4C = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _HostString4Dart = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _HostEncodeAccountC = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, Uint32, Uint32, Uint32);
+typedef _HostEncodeAccountDart = Pointer<FfiResult> Function(
+    Pointer<Void>, Pointer<Utf8>, int, int, int);
 
 typedef _HostResolveC = Pointer<FfiResult> Function(Pointer<Void>, Uint64, Uint8);
 typedef _HostResolveDart = Pointer<FfiResult> Function(Pointer<Void>, int, int);
@@ -62,15 +88,103 @@ class ChainHostBridge implements IChainHostService {
       // behaves exactly as before the migration.
       _available = false;
     }
-    // `chain_host_list_apps` is newer than the rest of the host: look it up
+    // `chain_host_list_apps` and the L2 pair (`chain_host_new_empty` /
+    // `chain_host_load_wasm`) are newer than the rest of the host: look them up
     // only after the required host symbols (including `_freeResult`) succeeded,
-    // in its own try/catch so a missing symbol cannot disable the whole bridge.
+    // each in its own try/catch so a missing symbol cannot disable the bridge.
     if (_available) {
+      final lib = CryptoBridge.nativeLibrary;
       try {
-        _listApps = CryptoBridge.nativeLibrary
-            .lookupFunction<_ListAppsC, _ListAppsDart>('chain_host_list_apps');
+        _listApps = lib.lookupFunction<_ListAppsC, _ListAppsDart>(
+            'chain_host_list_apps');
       } catch (_) {
         _listApps = null;
+      }
+      try {
+        _newHostEmpty = lib.lookupFunction<_NewHostEmptyC, _NewHostEmptyDart>(
+            'chain_host_new_empty');
+        _loadWasm = lib.lookupFunction<_LoadWasmC, _LoadWasmDart>(
+            'chain_host_load_wasm');
+      } catch (_) {
+        // Both L2 symbols ship together; a native build that predates the
+        // sandbox has neither and must keep working in L1 mode.
+        _newHostEmpty = null;
+        _loadWasm = null;
+      }
+      try {
+        _switchVault = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_switch_vault');
+      } catch (_) {
+        // Older native builds lack `chain_host_switch_vault`; degrade to no-op
+        // so the rest of the bridge stays usable.
+        _switchVault = null;
+      }
+      try {
+        _submitUr = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_submit_ur');
+      } catch (_) {
+        _submitUr = null;
+      }
+      try {
+        _clearUrDedup = lib.lookupFunction<_HostVoidC, _HostVoidDart>(
+            'chain_host_clear_ur_dedup');
+      } catch (_) {
+        _clearUrDedup = null;
+      }
+      try {
+        _deriveAccountByPath = lib.lookupFunction<_HostString2C, _HostString2Dart>(
+            'chain_host_derive_account_by_path');
+      } catch (_) {
+        _deriveAccountByPath = null;
+      }
+      try {
+        _exportPrivateKey = lib.lookupFunction<_HostString2C, _HostString2Dart>(
+            'chain_host_export_private_key');
+      } catch (_) {
+        _exportPrivateKey = null;
+      }
+      try {
+        _historyEncrypt = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_history_encrypt');
+      } catch (_) {
+        _historyEncrypt = null;
+      }
+      try {
+        _historyDecrypt = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_history_decrypt');
+      } catch (_) {
+        _historyDecrypt = null;
+      }
+      try {
+        _storeVaultSession = lib.lookupFunction<_HostString4C, _HostString4Dart>(
+            'chain_host_store_vault_session');
+      } catch (_) {
+        _storeVaultSession = null;
+      }
+      try {
+        _activateVault = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_activate_vault');
+      } catch (_) {
+        _activateVault = null;
+      }
+      try {
+        _removeVaultSession = lib.lookupFunction<_HostStringC, _HostStringDart>(
+            'chain_host_remove_vault_session');
+      } catch (_) {
+        _removeVaultSession = null;
+      }
+      try {
+        _verifyBackup = lib.lookupFunction<_HostString4C, _HostString4Dart>(
+            'chain_host_verify_backup');
+      } catch (_) {
+        _verifyBackup = null;
+      }
+      try {
+        _encodeCryptoAccount =
+            lib.lookupFunction<_HostEncodeAccountC, _HostEncodeAccountDart>(
+                'chain_host_encode_crypto_account');
+      } catch (_) {
+        _encodeCryptoAccount = null;
       }
     }
   }
@@ -85,17 +199,125 @@ class ChainHostBridge implements IChainHostService {
   late final _DeriveAccountDart _deriveAccountBridge;
   late final _FreeResultDart _freeResult;
   _ListAppsDart? _listApps;
+  _NewHostEmptyDart? _newHostEmpty;
+  _LoadWasmDart? _loadWasm;
+  _HostStringDart? _switchVault;
+  _HostStringDart? _submitUr;
+  _HostVoidDart? _clearUrDedup;
+  _HostString2Dart? _deriveAccountByPath;
+  _HostString2Dart? _exportPrivateKey;
+  _HostStringDart? _historyEncrypt;
+  _HostStringDart? _historyDecrypt;
+  _HostString4Dart? _storeVaultSession;
+  _HostStringDart? _activateVault;
+  _HostStringDart? _removeVaultSession;
+  _HostString4Dart? _verifyBackup;
+  _HostEncodeAccountDart? _encodeCryptoAccount;
 
   bool _available = false;
+  bool _wasmMode = false;
   Pointer<Void>? _host;
   String? _installedSeed;
   String? _installedModule;
+  String? _installedVaultId;
 
   /// Module the Rust host opens on creation.
   static const defaultModule = 'openledger.ethereum';
 
+  /// Build-time backend switch for mode L2:
+  ///
+  ///     flutter build apk --dart-define=CHAIN_HOST_MODE=wasm
+  ///
+  /// Anything other than `wasm` (including the default) keeps the statically
+  /// compiled chain modules.
+  static const chainHostMode =
+      String.fromEnvironment('CHAIN_HOST_MODE', defaultValue: 'native');
+
+  /// Chains packaged under `assets/wasm/`, in load order.
+  ///
+  /// The Rust host opens the first registered module, so the first entry must
+  /// stay `ethereum` to match [defaultModule].
+  static const wasmChains = <String>[
+    'ethereum',
+    'bitcoin',
+    'solana',
+    'tron',
+    'sui',
+    'near',
+    'ton',
+  ];
+
+  /// Asset path of one packaged chain module.
+  static String wasmAssetFor(String chain) =>
+      'assets/wasm/chain_wasm_$chain.wasm';
+
+  /// Whether the host is running the packaged `.wasm` modules instead of the
+  /// modules statically linked into the native library.
+  bool get isWasmMode => _wasmMode;
+
   @override
   bool get isAvailable => _available;
+
+  /// Boots mode L2 from the packaged `.wasm` assets.
+  ///
+  /// Only does work when the build set `CHAIN_HOST_MODE=wasm`; every failure
+  /// path (missing symbol, missing asset, rejected module) logs and leaves the
+  /// native host untouched, so the device keeps working instead of throwing.
+  /// Call before any seed or APDU reaches the host.
+  Future<bool> loadWasmModules({AssetBundle? bundle}) async {
+    if (_wasmMode) return true;
+    if (chainHostMode != 'wasm') return false;
+    final create = _newHostEmpty;
+    final load = _loadWasm;
+    if (!_available || create == null || load == null) {
+      debugPrint('[CHAIN HOST] wasm requested but the native build lacks L2 '
+          'symbols; keeping native modules');
+      return false;
+    }
+    // Never replace a host that may already hold a seed (e.g. hot restart).
+    if (_host != null) return false;
+    final stopwatch = Stopwatch()..start();
+    final host = create();
+    if (host == nullptr) return false;
+
+    final sources = bundle ?? rootBundle;
+    for (final chain in wasmChains) {
+      final asset = wasmAssetFor(chain);
+      final ByteData data;
+      try {
+        data = await sources.load(asset);
+      } catch (error) {
+        debugPrint('[CHAIN HOST] cannot read $asset: $error');
+        _freeHost(host);
+        return false;
+      }
+      final bytes =
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      if (bytes.isEmpty) {
+        debugPrint('[CHAIN HOST] empty wasm module: $asset');
+        _freeHost(host);
+        return false;
+      }
+      final ptr = malloc.allocate<Uint8>(bytes.length);
+      try {
+        ptr.asTypedList(bytes.length).setAll(0, bytes);
+        if (_invoke(() => load(host, ptr, bytes.length)) == null) {
+          debugPrint('[CHAIN HOST] wasm module rejected: $chain');
+          _freeHost(host);
+          return false;
+        }
+      } finally {
+        malloc.free(ptr);
+      }
+    }
+
+    _host = host;
+    _installedModule = defaultModule;
+    _wasmMode = true;
+    debugPrint('[CHAIN HOST] mode=wasm (${wasmChains.length} modules loaded '
+        'in ${stopwatch.elapsedMilliseconds} ms)');
+    return true;
+  }
 
   /// Chains compiled into the native host, with their objective metadata.
   ///
@@ -104,7 +326,10 @@ class ChainHostBridge implements IChainHostService {
   List<Map<String, dynamic>> listApps() {
     final lookup = _listApps;
     if (!_available || lookup == null) return const [];
-    final json = _invoke(() => lookup(nullptr));
+    // A live host reports what it actually registered — native modules,
+    // dynamically loaded `.wasm` ones, or a mix. A null handle keeps the
+    // static (compile-time) list for callers that never created a host.
+    final json = _invoke(() => lookup(_host ?? nullptr));
     if (json == null || json.isEmpty) return const [];
     return parseAppsList(json);
   }
@@ -174,6 +399,33 @@ class ChainHostBridge implements IChainHostService {
   }
 
   @override
+  ChainHostReply? submitUr(Uint8List cbor) {
+    final lookup = _submitUr;
+    if (!_available || lookup == null) return null;
+    final host = _ensureHost();
+    if (host == null) return null;
+    final text = CryptoBridge.hexEncode(cbor).toNativeUtf8();
+    try {
+      final (data, error) = _invokeWithError(() => lookup(host, text));
+      if (error != null) {
+        return ChainHostStatus('error', status: error);
+      }
+      return data == null ? null : parseReply(data);
+    } finally {
+      malloc.free(text);
+    }
+  }
+
+  @override
+  void clearUrDedup() {
+    final lookup = _clearUrDedup;
+    if (!_available || lookup == null) return;
+    final host = _host;
+    if (host == null) return;
+    _invoke(() => lookup(host));
+  }
+
+  @override
   Uint8List? resolve(int reviewId, {required bool approved}) {
     if (!_available) return null;
     final host = _ensureHost();
@@ -197,19 +449,218 @@ class ChainHostBridge implements IChainHostService {
     try {
       final json = _invoke(() =>
           _deriveAccountBridge(host, text, accountProfileIndex, addressIndex));
-      if (json == null) {
-        // The Rust side may have switched modules before failing; force the
-        // next APDU to re-open explicitly.
-        _installedModule = null;
-        return null;
-      }
-      _installedModule = moduleId;
+      if (json == null) return null;
+      // Rust runs `chain_host_derive_account` in an isolated temporary session
+      // and leaves the active BLE protocol session untouched, so
+      // `_installedModule` stays unchanged.
       final material = parseAccountMaterial(json);
       debugPrint('[CHAIN HOST] derive $moduleId#$addressIndex → '
           '${material?.address ?? 'fallback'}');
       return material;
     } finally {
       malloc.free(text);
+    }
+  }
+
+  @override
+  ChainAccountMaterial? deriveAccountByPath(String chain, String path) {
+    final lookup = _deriveAccountByPath;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final c = chain.toNativeUtf8();
+    final p = path.toNativeUtf8();
+    try {
+      final json = _invoke(() => lookup(host, c, p));
+      if (json == null || json.isEmpty) return null;
+      final map = jsonDecode(json) as Map<String, dynamic>;
+      final address = map['address'];
+      final publicKey = map['public_key'];
+      if (address is! String || address.isEmpty || publicKey is! String) {
+        return null;
+      }
+      return ChainAccountMaterial(address: address, publicKeyHex: publicKey);
+    } catch (_) {
+      return null;
+    } finally {
+      malloc.free(c);
+      malloc.free(p);
+    }
+  }
+
+  @override
+  String? exportPrivateKey(String chain, String path) {
+    final lookup = _exportPrivateKey;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final c = chain.toNativeUtf8();
+    final p = path.toNativeUtf8();
+    try {
+      return _invoke(() => lookup(host, c, p));
+    } finally {
+      malloc.free(c);
+      malloc.free(p);
+    }
+  }
+
+  @override
+  String? historyEncrypt(String plaintext) {
+    final lookup = _historyEncrypt;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final pt = plaintext.toNativeUtf8();
+    try {
+      return _invoke(() => lookup(host, pt));
+    } finally {
+      malloc.free(pt);
+    }
+  }
+
+  @override
+  String? historyDecrypt(String cipherHex) {
+    final lookup = _historyDecrypt;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final ct = cipherHex.toNativeUtf8();
+    try {
+      return _invoke(() => lookup(host, ct));
+    } finally {
+      malloc.free(ct);
+    }
+  }
+
+  @override
+  bool storeVaultSession({
+    required String vaultId,
+    required String seedHex,
+    required String mnemonic,
+    required String passphrase,
+  }) {
+    final lookup = _storeVaultSession;
+    if (!_available || lookup == null || vaultId.isEmpty || seedHex.isEmpty) {
+      return false;
+    }
+    final host = _ensureHost();
+    if (host == null) return false;
+    final v = vaultId.toNativeUtf8();
+    final s = seedHex.toNativeUtf8();
+    final m = mnemonic.toNativeUtf8();
+    final p = passphrase.toNativeUtf8();
+    try {
+      final ok = _invoke(() => lookup(host, v, s, m, p)) != null;
+      if (ok && _installedVaultId == null) {
+        _installedVaultId = vaultId;
+        _installedSeed = seedHex;
+      }
+      return ok;
+    } finally {
+      malloc.free(v);
+      malloc.free(s);
+      malloc.free(m);
+      malloc.free(p);
+    }
+  }
+
+  @override
+  bool activateVault(String vaultId) {
+    final lookup = _activateVault;
+    if (!_available || lookup == null || vaultId.isEmpty) return false;
+    final host = _ensureHost();
+    if (host == null) return false;
+    final v = vaultId.toNativeUtf8();
+    try {
+      final ok = _invoke(() => lookup(host, v)) != null;
+      if (ok) {
+        _installedVaultId = vaultId;
+        _installedSeed = null;
+      }
+      return ok;
+    } finally {
+      malloc.free(v);
+    }
+  }
+
+  @override
+  void removeVaultSession(String vaultId) {
+    final lookup = _removeVaultSession;
+    if (!_available || lookup == null || vaultId.isEmpty) return;
+    final host = _host;
+    if (host == null) return;
+    final v = vaultId.toNativeUtf8();
+    try {
+      _invoke(() => lookup(host, v));
+      if (_installedVaultId == vaultId) {
+        _installedVaultId = null;
+        _installedSeed = null;
+      }
+    } finally {
+      malloc.free(v);
+    }
+  }
+
+  @override
+  String? verifyBackup({
+    required String mode,
+    required String inputA,
+    String inputB = '',
+    String expected = '',
+  }) {
+    final lookup = _verifyBackup;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final m = mode.toNativeUtf8();
+    final a = inputA.toNativeUtf8();
+    final b = inputB.toNativeUtf8();
+    final e = expected.toNativeUtf8();
+    try {
+      return _invoke(() => lookup(host, m, a, b, e));
+    } finally {
+      malloc.free(m);
+      malloc.free(a);
+      malloc.free(b);
+      malloc.free(e);
+    }
+  }
+
+  @override
+  CryptoAccountExport? encodeCryptoAccount({
+    required String path,
+    int count = 1,
+    bool accountLevel = false,
+    int fragmentLength = 0,
+  }) {
+    final lookup = _encodeCryptoAccount;
+    if (!_available || lookup == null) return null;
+    final host = _host;
+    if (host == null) return null;
+    final p = path.toNativeUtf8();
+    try {
+      final json = _invoke(
+        () => lookup(host, p, count, accountLevel ? 1 : 0, fragmentLength),
+      );
+      if (json == null || json.isEmpty) return null;
+      final map = jsonDecode(json);
+      if (map is! Map<String, dynamic>) return null;
+      final frames = map['frames'];
+      final addresses = map['addresses'];
+      return CryptoAccountExport(
+        frames: frames is List
+            ? frames.whereType<String>().toList(growable: false)
+            : const [],
+        address: map['address'] as String? ?? '',
+        addresses: addresses is List
+            ? addresses.whereType<String>().toList(growable: false)
+            : const [],
+        path: map['path'] as String? ?? path,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      malloc.free(p);
     }
   }
 
@@ -222,12 +673,36 @@ class ChainHostBridge implements IChainHostService {
     _installedSeed = '';
   }
 
+  @override
+  void switchVault(String vaultId) {
+    if (!_available) return;
+    final lookup = _switchVault;
+    if (lookup == null || vaultId.isEmpty) return;
+    if (vaultId == _installedVaultId) return;
+    final host = _ensureHost();
+    if (host == null) return;
+    final text = vaultId.toNativeUtf8();
+    try {
+      if (_invoke(() => lookup(host, text)) != null) {
+        _installedVaultId = vaultId;
+        // `chain_host_switch_vault` clears the previous vault's seed on the
+        // Rust side; clear the mirror so the subsequent `setSeed` always
+        // installs the new vault's seed.
+        _installedSeed = null;
+      }
+    } finally {
+      malloc.free(text);
+    }
+  }
+
   /// Releases the native handle. Seed material is cleared inside Rust.
   void dispose() {
     final host = _host;
     _host = null;
     _installedSeed = null;
     _installedModule = null;
+    _installedVaultId = null;
+    _wasmMode = false;
     if (host != null && _available) {
       _freeHost(host);
     }
@@ -244,29 +719,37 @@ class ChainHostBridge implements IChainHostService {
     return created;
   }
 
-  /// Runs one exported call and returns its JSON payload, or `null` on error.
-  String? _invoke(Pointer<FfiResult> Function() call) {
+  /// Runs one exported call and returns `(json, null)` on success or
+  /// `(null, errorMessage)` on native error.
+  (String?, String?) _invokeWithError(Pointer<FfiResult> Function() call) {
     Pointer<FfiResult> result;
     try {
       result = call();
-    } catch (_) {
-      return null;
+    } catch (error) {
+      return (null, error.toString());
     }
-    if (result == nullptr) return null;
+    if (result == nullptr) return (null, 'null native result');
     final view = result.ref;
     final failed = view.errorCode != 0;
     final String? data;
+    final String? errorMsg;
     if (failed) {
-      // 静默吞错会让 E2E 只剩一个 6D00；至少把宿主给的原因打出来。
-      debugPrint('[CHAIN HOST] ffi error ${view.errorCode}: '
-          '${view.errorMsg == nullptr ? '' : view.errorMsg.toDartString()}');
+      errorMsg = view.errorMsg == nullptr
+          ? 'native error ${view.errorCode}'
+          : view.errorMsg.toDartString();
+      debugPrint('[CHAIN HOST] ffi error ${view.errorCode}: $errorMsg');
       data = null;
-    } else if (view.data == nullptr) {
-      data = '';
     } else {
-      data = view.data.toDartString();
+      errorMsg = null;
+      data = view.data == nullptr ? '' : view.data.toDartString();
     }
     _freeResult(result);
+    return (data, errorMsg);
+  }
+
+  /// Runs one exported call and returns its JSON payload, or `null` on error.
+  String? _invoke(Pointer<FfiResult> Function() call) {
+    final (data, _) = _invokeWithError(call);
     return data;
   }
 
