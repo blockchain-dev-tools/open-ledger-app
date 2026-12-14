@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../biz/qr_sign_flow.dart';
+import '../../core/interfaces/chain_host_service.dart';
 import '../../core/interfaces/ur_codec.dart';
+import '../../core/models/signature_record.dart';
 import '../../generated/l10n/app_localizations.dart';
 import '../theme/color_tokens.dart';
 import 'keystone_review_page.dart';
@@ -12,12 +14,16 @@ import 'keystone_review_page.dart';
 /// 相机界面固定用深色 chrome（白底取景框看不清），与助记词扫码页一致。
 class KeystoneScanPage extends StatefulWidget {
   final IUrCodec codec;
-  final String seedHex;
+  final IChainHostService chainHost;
+  final void Function(bool suppressed)? onIdleLockSuppressed;
+  final void Function(SignatureRecord record)? onRecordHistory;
 
   const KeystoneScanPage({
     super.key,
     required this.codec,
-    required this.seedHex,
+    required this.chainHost,
+    this.onIdleLockSuppressed,
+    this.onRecordHistory,
   });
 
   @override
@@ -27,7 +33,9 @@ class KeystoneScanPage extends StatefulWidget {
 class _KeystoneScanPageState extends State<KeystoneScanPage> {
   late final QrSignFlow _flow = QrSignFlow(
     codec: widget.codec,
-    seedHex: widget.seedHex,
+    chainHost: widget.chainHost,
+    onIdleLockSuppressed: widget.onIdleLockSuppressed,
+    onRecordHistory: widget.onRecordHistory,
   );
 
   final MobileScannerController _controller = MobileScannerController(
@@ -98,6 +106,7 @@ class _KeystoneScanPageState extends State<KeystoneScanPage> {
       QrSignFailure.timeout => l10n.keystoneErrorTimeout,
       QrSignFailure.unexpectedQr => l10n.keystoneErrorUnexpectedQr,
       QrSignFailure.invalidRequest => l10n.keystoneErrorInvalidRequest,
+      QrSignFailure.duplicateRequest => l10n.keystoneErrorInvalidRequest,
       QrSignFailure.codecUnavailable => l10n.keystoneErrorCodecUnavailable,
       QrSignFailure.signingFailed => l10n.keystoneErrorSigning,
       null => '',

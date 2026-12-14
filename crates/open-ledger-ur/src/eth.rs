@@ -169,6 +169,15 @@ impl EthSignRequest {
         })
     }
 
+    /// 解析后的 BIP-32 路径分量（硬化位带 `0x8000_0000`），供 `ChainHost` 的 `Wire::Ur` 封装使用。
+    pub fn path_u32(&self) -> Result<Vec<u32>> {
+        let components = crate::path::parse_path(&self.path)?;
+        Ok(components
+            .into_iter()
+            .map(|(index, hardened)| if hardened { index | 0x8000_0000 } else { index })
+            .collect())
+    }
+
     /// 设备要签的 32 字节摘要。
     pub fn signing_hash(&self) -> Result<[u8; 32]> {
         match self.data_type {

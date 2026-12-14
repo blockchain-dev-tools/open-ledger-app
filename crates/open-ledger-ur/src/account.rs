@@ -353,7 +353,7 @@ mod tests {
             let components = keypath.as_map().unwrap()[0].1.as_array().unwrap();
             // 摊平数组：…, index, hardened
             let index = components[components.len() - 2].as_integer().unwrap();
-            assert_eq!(i128::from(index.clone()), offset as i128);
+            assert_eq!(i128::from(index), offset as i128);
         }
         assert_ne!(keys[0], keys[1], "each address needs its own key");
     }

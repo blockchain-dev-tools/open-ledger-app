@@ -6,6 +6,8 @@
 //!
 //! 模块不接触 seed：公钥通过 `NeedPublicKey` 向宿主请求，地址由公钥本地计算。
 
+mod eip712;
+
 use chain_app_api::{
     AppDescriptor, AppError, CancelReason, CapabilitySet, ChainApp, Curve, DerivationRule,
     DerivationScheme, Effect, Event, ExchangeId, Field, FieldValue, FinishStatus, HostCrypto,
@@ -13,6 +15,10 @@ use chain_app_api::{
     ReviewAction, ReviewDocument, ReviewOutcome, ReviewRequest, ReviewSection, Risk, RiskLevel,
     RiskSource, ServiceResult, SessionConfig, SignOperation, SignPlan, SignScheme, Wire,
     API_VERSION,
+};
+use eip712::{
+    eip712_v1_review, Eip712Data, Eip712Session, INS_EIP712_FILTERING, INS_EIP712_STRUCT_DEF,
+    INS_EIP712_STRUCT_IMPL,
 };
 
 pub mod sw {
@@ -41,6 +47,7 @@ const P2_PROCESS: u8 = 0x00;
 const P2_STORE_ONLY: u8 = 0x01;
 const P2_START_FLOW: u8 = 0x02;
 const P2_EIP712_V0: u8 = 0x00;
+const P2_EIP712_V1: u8 = 0x01;
 
 /// 与宿主单帧预算一致；超出即拒，不分配。
 const MAX_PERSONAL_MESSAGE: usize = 4096;
@@ -77,9 +84,22 @@ const SELECTOR_SAFE_EXEC_TRANSACTION: [u8; 4] = [0x6a, 0x76, 0x12, 0x02];
 
 /// 风险 code：宿主据此选固定样式，设备不定义文案。
 const RISK_UNLIMITED_APPROVAL: &str = "eth.unlimited_approval";
-const RISK_DELEGATECALL: &str = "eth.delegatecall";
+pub(crate) const RISK_DELEGATECALL: &str = "eth.delegatecall";
+pub(crate) const RISK_SAFE_GAS_REFUND: &str = "eth.safe_gas_refund";
 const RISK_UNKNOWN_SELECTOR: &str = "eth.unknown_selector";
+const RISK_BINARY_MESSAGE: &str = "eth.binary_message";
 const MAX_SAFE_OWNERS: usize = 16;
+
+/// `Wire::Ur` 二进制封装头常量（供宿主 `open-ledger-ffi` 编码、`chain-app-ethereum` 解码）。
+///
+/// 布局：
+/// `[version=1][data_type(1|3|4)][flags][chain_id? u32 BE][expected_address? 20B][path_len u8][path u32 BE...][sign_data_len u32 BE][sign_data...]`
+pub const UR_ENVELOPE_VERSION: u8 = 1;
+pub const UR_DATA_TYPE_TRANSACTION: u8 = 1;
+pub const UR_DATA_TYPE_PERSONAL_MESSAGE: u8 = 3;
+pub const UR_DATA_TYPE_TYPED_TRANSACTION: u8 = 4;
+pub const UR_FLAG_HAS_CHAIN_ID: u8 = 0x01;
+pub const UR_FLAG_HAS_ADDRESS: u8 = 0x02;
 
 const DEFAULT_PATH: [u32; 5] = [
     0x8000_002c, // 44'
@@ -159,7 +179,7 @@ pub fn checksum_address(address: &[u8; 20], crypto: &dyn HostCrypto) -> String {
         .collect()
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -186,7 +206,7 @@ fn rlp_addr(item: &rlp::Rlp) -> String {
 }
 
 /// 大端 bytes → 十进制字符串。
-fn bytes_to_decimal(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_decimal(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "0".to_string();
     }
@@ -259,6 +279,8 @@ enum Stage {
     CollectingPersonal,
     /// 交易 RLP 还没收全（按 RLP 头算出的总长判断）。
     CollectingTx,
+    /// EIP-712 V1 结构定义 / 实参流式收集中。
+    CollectingEip712,
 }
 
 /// 已冻结、待审阅的签名语义。载荷由模块持有，签名由宿主执行。
@@ -276,16 +298,24 @@ enum SignKind {
         domain_hash: [u8; 32],
         struct_hash: [u8; 32],
     },
+    Eip712V1(Eip712Data),
 }
 
 struct Pending {
     exchange_id: ExchangeId,
+    wire: Wire,
     path: Vec<u32>,
     confirm: bool,
     with_chain_code: bool,
     public_key: Vec<u8>,
     address: String,
     chain_code: Option<Vec<u8>>,
+    /// QR `eth-sign-request` 可选携带的地址；存在时必须与派生地址一致（I15.1）。
+    expected_address: Option<[u8; 20]>,
+    /// QR `eth-sign-request` 可选携带的 chain id（用于 EIP-155 `v` 与展示补全）。
+    ur_chain_id: Option<u32>,
+    /// QR `eth-sign-request` 的 `data-type`（1 / 3 / 4）。
+    ur_data_type: Option<u8>,
     /// 签名类请求；地址确认时为 `None`。
     sign: Option<SignKind>,
     /// personal message 协议声明的总长；其他情况为 0。
@@ -304,6 +334,7 @@ pub struct EthereumModule {
     stage: Stage,
     pending: Option<Pending>,
     tx: Option<TxBuffer>,
+    eip712: Option<Eip712Session>,
     /// 本机账户请求的 `request_id`（`LocalCommand::DeriveAccount`）。
     local: Option<u64>,
 }
@@ -320,12 +351,22 @@ impl EthereumModule {
             stage: Stage::Idle,
             pending: None,
             tx: None,
+            eip712: None,
             local: None,
         }
     }
 
     fn emit(&self, exchange_id: ExchangeId, payload: Vec<u8>) -> Effect {
         self.emit_state(exchange_id, payload, OperationState::Final)
+    }
+
+    fn emit_wire(&self, wire: Wire, exchange_id: ExchangeId, payload: Vec<u8>) -> Effect {
+        Effect::Emit {
+            wire,
+            exchange_id,
+            payload,
+            state: OperationState::Final,
+        }
     }
 
     fn emit_state(
@@ -342,11 +383,172 @@ impl EthereumModule {
         }
     }
 
+    /// 处理 Keystone `Wire::Ur` 二进制封装的 `eth-sign-request`。
+    ///
+    /// 复用与 BLE APDU 完全相同的 `NeedPublicKey` → `transaction_review`/`personal_review` →
+    /// `NeedReview` → `handle_review` 路径，避免任何双轨解析或绕过 `HostKeyService`。
+    fn handle_ur(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
+        if !matches!(self.stage, Stage::Idle) {
+            return Err(AppError::InvalidEvent("busy".into()));
+        }
+        let mut cursor = 0usize;
+        let read_u8 = |cur: &mut usize| -> Option<u8> {
+            let b = *bytes.get(*cur)?;
+            *cur += 1;
+            Some(b)
+        };
+        let read_exact = |cur: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = cur.checked_add(n)?;
+            let slice = bytes.get(*cur..end)?;
+            *cur = end;
+            Some(slice)
+        };
+
+        let version = read_u8(&mut cursor)
+            .ok_or_else(|| AppError::BadRequest("truncated UR envelope".into()))?;
+        if version != UR_ENVELOPE_VERSION {
+            return Err(AppError::BadRequest(format!(
+                "unsupported UR envelope version {version}"
+            )));
+        }
+        let data_type = read_u8(&mut cursor)
+            .ok_or_else(|| AppError::BadRequest("truncated UR data type".into()))?;
+        if !matches!(
+            data_type,
+            UR_DATA_TYPE_TRANSACTION
+                | UR_DATA_TYPE_PERSONAL_MESSAGE
+                | UR_DATA_TYPE_TYPED_TRANSACTION
+        ) {
+            return Err(AppError::BadRequest(format!(
+                "unsupported UR data type {data_type}"
+            )));
+        }
+        let flags = read_u8(&mut cursor)
+            .ok_or_else(|| AppError::BadRequest("truncated UR flags".into()))?;
+        if flags & !(UR_FLAG_HAS_CHAIN_ID | UR_FLAG_HAS_ADDRESS) != 0 {
+            return Err(AppError::BadRequest("unknown UR envelope flags".into()));
+        }
+        let ur_chain_id = if flags & UR_FLAG_HAS_CHAIN_ID != 0 {
+            let raw = read_exact(&mut cursor, 4)
+                .ok_or_else(|| AppError::BadRequest("truncated UR chain_id".into()))?;
+            Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        } else {
+            None
+        };
+        let expected_address = if flags & UR_FLAG_HAS_ADDRESS != 0 {
+            let raw = read_exact(&mut cursor, 20)
+                .ok_or_else(|| AppError::BadRequest("truncated UR address".into()))?;
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(raw);
+            Some(addr)
+        } else {
+            None
+        };
+        let path_len = read_u8(&mut cursor)
+            .ok_or_else(|| AppError::BadRequest("truncated UR path length".into()))?
+            as usize;
+        if path_len == 0 || path_len > 10 {
+            return Err(AppError::BadRequest("invalid UR derivation path".into()));
+        }
+        let path_bytes = read_exact(&mut cursor, path_len * 4)
+            .ok_or_else(|| AppError::BadRequest("truncated UR path".into()))?;
+        let mut path = Vec::with_capacity(path_len);
+        for chunk in path_bytes.chunks_exact(4) {
+            path.push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let data_len_raw = read_exact(&mut cursor, 4)
+            .ok_or_else(|| AppError::BadRequest("truncated UR sign_data length".into()))?;
+        let data_len = u32::from_be_bytes([
+            data_len_raw[0],
+            data_len_raw[1],
+            data_len_raw[2],
+            data_len_raw[3],
+        ]) as usize;
+        if data_len == 0 || data_len > MAX_TX_BYTES {
+            return Err(AppError::BadRequest("invalid UR sign_data size".into()));
+        }
+        let sign_data = read_exact(&mut cursor, data_len)
+            .ok_or_else(|| AppError::BadRequest("truncated UR sign_data".into()))?
+            .to_vec();
+        if cursor != bytes.len() {
+            return Err(AppError::BadRequest("trailing bytes in UR envelope".into()));
+        }
+
+        let sign = match data_type {
+            UR_DATA_TYPE_PERSONAL_MESSAGE => SignKind::Personal { message: sign_data },
+            UR_DATA_TYPE_TYPED_TRANSACTION => {
+                if sign_data[0] > 0x7f {
+                    return Err(AppError::BadRequest(
+                        "typed transaction must start with a type byte <= 0x7f".into(),
+                    ));
+                }
+                SignKind::Transaction {
+                    bytes: sign_data,
+                    typed: true,
+                }
+            }
+            UR_DATA_TYPE_TRANSACTION => {
+                let typed = sign_data[0] <= 0x7f;
+                SignKind::Transaction {
+                    bytes: sign_data,
+                    typed,
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        self.pending = Some(Pending {
+            exchange_id,
+            wire: Wire::Ur,
+            path: path.clone(),
+            confirm: false,
+            with_chain_code: false,
+            public_key: Vec::new(),
+            address: String::new(),
+            chain_code: None,
+            expected_address,
+            ur_chain_id,
+            ur_data_type: Some(data_type),
+            sign: Some(sign),
+            declared: 0,
+        });
+        self.stage = Stage::AwaitKey;
+        Ok(Effect::NeedPublicKey {
+            service_id: 6,
+            request: PublicKeyRequest {
+                derivation_scheme: DerivationScheme::Bip32Secp256k1,
+                curve: Curve::Secp256k1,
+                path,
+                output: KeyOutput::UncompressedSecp256k1,
+                include_chain_code: false,
+            },
+        })
+    }
+
     fn handle_apdu(&mut self, exchange_id: ExchangeId, bytes: &[u8]) -> Result<Effect, AppError> {
         let apdu =
             Apdu::parse(bytes).ok_or_else(|| AppError::BadRequest("truncated APDU".into()))?;
         if apdu.cla != CLA_ETH {
             return Ok(self.emit(exchange_id, status(sw::CLA_NOT_SUPPORTED)));
+        }
+        if apdu.ins == INS_EIP712_STRUCT_DEF
+            || apdu.ins == INS_EIP712_STRUCT_IMPL
+            || apdu.ins == INS_EIP712_FILTERING
+        {
+            if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
+                return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
+            }
+            return self.handle_eip712_stream(exchange_id, &apdu);
+        }
+        if apdu.ins == INS_SIGN_EIP712 {
+            if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
+                return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
+            }
+            return self.handle_eip712(exchange_id, &apdu);
+        }
+        // 收集续块期间不接受其他命令，避免把半条消息与地址请求搅在一起。
+        if matches!(self.stage, Stage::CollectingEip712) {
+            return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
         }
         if apdu.ins == INS_SIGN_PERSONAL {
             return self.handle_personal(exchange_id, &apdu);
@@ -354,10 +556,6 @@ impl EthereumModule {
         if apdu.ins == INS_SIGN_TX {
             return self.handle_transaction(exchange_id, &apdu);
         }
-        if apdu.ins == INS_SIGN_EIP712 {
-            return self.handle_eip712(exchange_id, &apdu);
-        }
-        // 收集续块期间不接受其他命令，避免把半条消息与地址请求搅在一起。
         if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
             return Ok(self.emit(exchange_id, status(sw::UNKNOWN_INS)));
         }
@@ -377,12 +575,16 @@ impl EthereumModule {
 
         self.pending = Some(Pending {
             exchange_id,
+            wire: Wire::LedgerApdu,
             path: path.clone(),
             confirm: apdu.p1 == P1_CONFIRM,
             with_chain_code: apdu.p2 == P2_CHAIN_CODE,
             public_key: Vec::new(),
             address: String::new(),
             chain_code: None,
+            expected_address: None,
+            ur_chain_id: None,
+            ur_data_type: None,
             sign: None,
             declared: 0,
         });
@@ -458,9 +660,13 @@ impl EthereumModule {
         }
         let key = match result {
             ServiceResult::PublicKey(key) => key,
-            ServiceResult::Failed(_) => {
-                let exchange_id = self.pending.take().map(|p| p.exchange_id).unwrap_or(1);
+            ServiceResult::Failed(err) => {
+                let pending = self.pending.take();
                 self.stage = Stage::Idle;
+                if pending.as_ref().is_some_and(|p| p.wire == Wire::Ur) {
+                    return Err(AppError::BadRequest(err.to_string()));
+                }
+                let exchange_id = pending.map(|p| p.exchange_id).unwrap_or(1);
                 return Ok(self.emit(exchange_id, status(sw::UNKNOWN)));
             }
             ServiceResult::Storage(_) | ServiceResult::SharedSecret(_) => {
@@ -470,14 +676,18 @@ impl EthereumModule {
         let address = match address_from_uncompressed(&key.bytes, crypto) {
             Some(address) => address,
             None => {
-                let exchange_id = self.pending.take().map(|p| p.exchange_id).unwrap_or(1);
+                let pending = self.pending.take();
                 self.stage = Stage::Idle;
+                if pending.as_ref().is_some_and(|p| p.wire == Wire::Ur) {
+                    return Err(AppError::BadRequest("invalid public key".into()));
+                }
+                let exchange_id = pending.map(|p| p.exchange_id).unwrap_or(1);
                 return Ok(self.emit(exchange_id, status(sw::UNKNOWN)));
             }
         };
         let address_text = checksum_address(&address, crypto);
 
-        let (exchange_id, path, confirm, with_chain_code, sign) = {
+        let (exchange_id, wire, path, confirm, with_chain_code, expected_address, ur_chain_id, sign) = {
             let pending = self
                 .pending
                 .as_mut()
@@ -487,25 +697,51 @@ impl EthereumModule {
             pending.chain_code = key.chain_code.clone();
             (
                 pending.exchange_id,
+                pending.wire,
                 pending.path.clone(),
                 pending.confirm,
                 pending.with_chain_code,
+                pending.expected_address,
+                pending.ur_chain_id,
                 pending.sign.clone(),
             )
         };
+
+        // I15.1：请求带地址时必须与本机派生地址一致，不一致直接拒绝，绝不进入审阅或签名。
+        if let Some(expected) = expected_address {
+            if expected != address {
+                self.pending = None;
+                self.stage = Stage::Idle;
+                return Err(AppError::BadRequest(
+                    "request address does not match the derived account".into(),
+                ));
+            }
+        }
 
         // 签名类请求：地址只用于展示，随后进入审阅。
         if let Some(sign) = sign {
             let request = match sign {
                 SignKind::Personal { message } => {
-                    personal_review(&address_text, &path, &message, crypto)
+                    personal_review(&address_text, &path, &message, wire, crypto)
                 }
                 SignKind::Transaction { bytes, typed } => {
-                    match transaction_review(&address_text, &path, &bytes, typed, crypto) {
+                    match transaction_review(
+                        &address_text,
+                        &path,
+                        &bytes,
+                        typed,
+                        ur_chain_id,
+                        crypto,
+                    ) {
                         Some(request) => request,
                         None => {
                             self.pending = None;
                             self.stage = Stage::Idle;
+                            if wire == Wire::Ur {
+                                return Err(AppError::BadRequest(
+                                    "invalid transaction payload".into(),
+                                ));
+                            }
                             return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
                         }
                     }
@@ -514,6 +750,16 @@ impl EthereumModule {
                     domain_hash,
                     struct_hash,
                 } => eip712_review(&address_text, &path, &domain_hash, &struct_hash, crypto),
+                SignKind::Eip712V1(data) => {
+                    match eip712_v1_review(&address_text, &path, &data, crypto) {
+                        Some(request) => request,
+                        None => {
+                            self.pending = None;
+                            self.stage = Stage::Idle;
+                            return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
+                        }
+                    }
+                }
             };
             self.stage = Stage::AwaitReview;
             return Ok(Effect::NeedReview {
@@ -577,6 +823,35 @@ impl EthereumModule {
             .take()
             .ok_or_else(|| AppError::InvalidEvent("no pending review".into()))?;
         self.stage = Stage::Idle;
+        if pending.wire == Wire::Ur {
+            let payload = match outcome {
+                ReviewOutcome::Approved { signatures } => match signatures.first() {
+                    Some(signature) if signature.bytes.len() == 64 => {
+                        match signature.recovery_id {
+                            Some(recovery) => {
+                                let v = ur_signature_v(
+                                    pending.ur_data_type,
+                                    &pending.sign,
+                                    pending.ur_chain_id,
+                                    recovery,
+                                );
+                                // Keystone `eth-signature` 布局：r(32) || s(32) || v(1)。
+                                let mut out = Vec::with_capacity(65);
+                                out.extend_from_slice(&signature.bytes);
+                                out.push(v);
+                                out
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                },
+                ReviewOutcome::Rejected | ReviewOutcome::TimedOut | ReviewOutcome::Failed(_) => {
+                    Vec::new()
+                }
+            };
+            return Ok(self.emit_wire(Wire::Ur, pending.exchange_id, payload));
+        }
         let payload = match &pending.sign {
             Some(kind) => {
                 // typed tx（EIP-2930/1559）的 v 是 0/1；legacy 与消息、EIP-712 用 27/28。
@@ -651,12 +926,16 @@ impl EthereumModule {
                 if buffer.len() < declared {
                     self.pending = Some(Pending {
                         exchange_id,
+                        wire: Wire::LedgerApdu,
                         path,
                         confirm: false,
                         with_chain_code: false,
                         public_key: Vec::new(),
                         address: String::new(),
                         chain_code: None,
+                        expected_address: None,
+                        ur_chain_id: None,
+                        ur_data_type: None,
                         sign: Some(SignKind::Personal { message: buffer }),
                         declared,
                     });
@@ -717,12 +996,16 @@ impl EthereumModule {
     ) -> Result<Effect, AppError> {
         self.pending = Some(Pending {
             exchange_id,
+            wire: Wire::LedgerApdu,
             path: path.clone(),
             confirm: false,
             with_chain_code: false,
             public_key: Vec::new(),
             address: String::new(),
             chain_code: None,
+            expected_address: None,
+            ur_chain_id: None,
+            ur_data_type: None,
             sign: Some(SignKind::Personal { message }),
             declared: 0,
         });
@@ -825,12 +1108,16 @@ impl EthereumModule {
         let typed = tx.bytes[0] <= 0x7f;
         self.pending = Some(Pending {
             exchange_id,
+            wire: Wire::LedgerApdu,
             path: tx.path.clone(),
             confirm: false,
             with_chain_code: false,
             public_key: Vec::new(),
             address: String::new(),
             chain_code: None,
+            expected_address: None,
+            ur_chain_id: None,
+            ur_data_type: None,
             sign: Some(SignKind::Transaction {
                 bytes: tx.bytes,
                 typed,
@@ -850,49 +1137,152 @@ impl EthereumModule {
         })
     }
 
-    /// `E0 0C SIGN_EIP_712_MESSAGE`，只实现 V0 单步（`P2=0x00`）。
+    /// `E0 1A` / `E0 1C` / `E0 1E`：EIP-712 V1 结构定义、实参流式传输与可选过滤。
+    fn handle_eip712_stream(
+        &mut self,
+        exchange_id: ExchangeId,
+        apdu: &Apdu,
+    ) -> Result<Effect, AppError> {
+        let result = match apdu.ins {
+            INS_EIP712_STRUCT_DEF => {
+                let session = self.eip712.get_or_insert_with(Eip712Session::new);
+                session.handle_struct_def(apdu)
+            }
+            INS_EIP712_STRUCT_IMPL => match self.eip712.as_mut() {
+                Some(session) => session.handle_struct_impl(apdu),
+                None => Err(sw::WRONG_DATA),
+            },
+            INS_EIP712_FILTERING => match self.eip712.as_ref() {
+                Some(session) => session.handle_filtering(apdu),
+                None => Err(sw::WRONG_DATA),
+            },
+            _ => Err(sw::UNKNOWN_INS),
+        };
+        match result {
+            Ok(()) => {
+                self.stage = Stage::CollectingEip712;
+                Ok(self.emit_state(exchange_id, status(sw::OK), OperationState::Collecting))
+            }
+            Err(code) => {
+                self.eip712 = None;
+                self.stage = Stage::Idle;
+                Ok(self.emit(exchange_id, status(code)))
+            }
+        }
+    }
+
+    /// `E0 0C SIGN_EIP_712_MESSAGE`：支持 V0 单步（`P2=0x00`）与 V1 流式（`P2=0x01`）。
     fn handle_eip712(&mut self, exchange_id: ExchangeId, apdu: &Apdu) -> Result<Effect, AppError> {
-        if apdu.p1 != P1_FIRST_BLOCK || apdu.p2 != P2_EIP712_V0 {
-            // V1 流式形态未实现，明确拒绝而不是误读。
+        if apdu.p1 != P1_FIRST_BLOCK {
+            self.eip712 = None;
+            self.stage = Stage::Idle;
             return Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)));
         }
-        let (path, rest) = match split_path(&apdu.data) {
-            Some(split) => split,
-            None => return Ok(self.emit(exchange_id, status(sw::WRONG_DATA))),
-        };
-        if rest.len() != 64 {
-            return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
-        }
-        let mut domain_hash = [0u8; 32];
-        let mut struct_hash = [0u8; 32];
-        domain_hash.copy_from_slice(&rest[..32]);
-        struct_hash.copy_from_slice(&rest[32..]);
+        match apdu.p2 {
+            P2_EIP712_V0 => {
+                if matches!(self.stage, Stage::CollectingEip712) {
+                    self.eip712 = None;
+                    self.stage = Stage::Idle;
+                    return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
+                }
+                let (path, rest) = match split_path(&apdu.data) {
+                    Some(split) => split,
+                    None => return Ok(self.emit(exchange_id, status(sw::WRONG_DATA))),
+                };
+                if rest.len() != 64 {
+                    return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
+                }
+                let mut domain_hash = [0u8; 32];
+                let mut struct_hash = [0u8; 32];
+                domain_hash.copy_from_slice(&rest[..32]);
+                struct_hash.copy_from_slice(&rest[32..]);
 
-        self.pending = Some(Pending {
-            exchange_id,
-            path: path.clone(),
-            confirm: false,
-            with_chain_code: false,
-            public_key: Vec::new(),
-            address: String::new(),
-            chain_code: None,
-            sign: Some(SignKind::Eip712 {
-                domain_hash,
-                struct_hash,
-            }),
-            declared: 0,
-        });
-        self.stage = Stage::AwaitKey;
-        Ok(Effect::NeedPublicKey {
-            service_id: 5,
-            request: PublicKeyRequest {
-                derivation_scheme: DerivationScheme::Bip32Secp256k1,
-                curve: Curve::Secp256k1,
-                path,
-                output: KeyOutput::UncompressedSecp256k1,
-                include_chain_code: false,
-            },
-        })
+                self.pending = Some(Pending {
+                    exchange_id,
+                    wire: Wire::LedgerApdu,
+                    path: path.clone(),
+                    confirm: false,
+                    with_chain_code: false,
+                    public_key: Vec::new(),
+                    address: String::new(),
+                    chain_code: None,
+                    expected_address: None,
+                    ur_chain_id: None,
+                    ur_data_type: None,
+                    sign: Some(SignKind::Eip712 {
+                        domain_hash,
+                        struct_hash,
+                    }),
+                    declared: 0,
+                });
+                self.stage = Stage::AwaitKey;
+                Ok(Effect::NeedPublicKey {
+                    service_id: 5,
+                    request: PublicKeyRequest {
+                        derivation_scheme: DerivationScheme::Bip32Secp256k1,
+                        curve: Curve::Secp256k1,
+                        path,
+                        output: KeyOutput::UncompressedSecp256k1,
+                        include_chain_code: false,
+                    },
+                })
+            }
+            P2_EIP712_V1 => {
+                let session = match self.eip712.take() {
+                    Some(session) => session,
+                    None => {
+                        self.stage = Stage::Idle;
+                        return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
+                    }
+                };
+                let (path, rest) = match split_path(&apdu.data) {
+                    Some(split) if split.1.is_empty() => split,
+                    _ => {
+                        self.stage = Stage::Idle;
+                        return Ok(self.emit(exchange_id, status(sw::WRONG_DATA)));
+                    }
+                };
+                let _ = rest;
+                let data = match session.finish() {
+                    Ok(data) => data,
+                    Err(code) => {
+                        self.stage = Stage::Idle;
+                        return Ok(self.emit(exchange_id, status(code)));
+                    }
+                };
+                self.pending = Some(Pending {
+                    exchange_id,
+                    wire: Wire::LedgerApdu,
+                    path: path.clone(),
+                    confirm: false,
+                    with_chain_code: false,
+                    public_key: Vec::new(),
+                    address: String::new(),
+                    chain_code: None,
+                    expected_address: None,
+                    ur_chain_id: None,
+                    ur_data_type: None,
+                    sign: Some(SignKind::Eip712V1(data)),
+                    declared: 0,
+                });
+                self.stage = Stage::AwaitKey;
+                Ok(Effect::NeedPublicKey {
+                    service_id: 5,
+                    request: PublicKeyRequest {
+                        derivation_scheme: DerivationScheme::Bip32Secp256k1,
+                        curve: Curve::Secp256k1,
+                        path,
+                        output: KeyOutput::UncompressedSecp256k1,
+                        include_chain_code: false,
+                    },
+                })
+            }
+            _ => {
+                self.eip712 = None;
+                self.stage = Stage::Idle;
+                Ok(self.emit(exchange_id, status(sw::WRONG_P1_P2)))
+            }
+        }
     }
 }
 
@@ -985,11 +1375,11 @@ enum SafeDeployParse {
     Valid(SafeDeployment),
 }
 
-fn checksum_hex(address: &[u8; 20], crypto: &dyn HostCrypto) -> String {
+pub(crate) fn checksum_hex(address: &[u8; 20], crypto: &dyn HostCrypto) -> String {
     format!("0x{}", checksum_address(address, crypto))
 }
 
-fn is_zero_address(address: &[u8; 20]) -> bool {
+pub(crate) fn is_zero_address(address: &[u8; 20]) -> bool {
     address.iter().all(|byte| *byte == 0)
 }
 
@@ -1062,9 +1452,9 @@ fn abi_address_array(data: &[u8], offset: usize) -> Option<Vec<[u8; 20]>> {
 }
 
 /// 合约调用解码结果：通用字段之外追加的字段与风险项。
-struct ContractCall {
-    fields: Vec<Field>,
-    risks: Vec<Risk>,
+pub(crate) struct ContractCall {
+    pub(crate) fields: Vec<Field>,
+    pub(crate) risks: Vec<Risk>,
 }
 
 fn call_field_key(prefix: &str, suffix: &str) -> String {
@@ -1117,7 +1507,7 @@ fn unlimited_approval_risk(method: &str) -> Risk {
     }
 }
 
-fn unknown_selector_risk() -> Risk {
+pub(crate) fn unknown_selector_risk() -> Risk {
     Risk {
         code: RISK_UNKNOWN_SELECTOR.into(),
         severity: RiskLevel::Warning,
@@ -1308,7 +1698,7 @@ fn decode_erc20_family(data: &[u8], prefix: &str, crypto: &dyn HostCrypto) -> Op
 
 /// 顶层入口：识别已知合约调用；未命中的返回 None，调用方保留原始
 /// data 视图并把 parse_status 降为 Partial。
-fn decode_contract_call(data: &[u8], crypto: &dyn HostCrypto) -> Option<ContractCall> {
+pub(crate) fn decode_contract_call(data: &[u8], crypto: &dyn HostCrypto) -> Option<ContractCall> {
     if data.len() < 4 {
         return None;
     }
@@ -1325,7 +1715,7 @@ fn decode_contract_call(data: &[u8], crypto: &dyn HostCrypto) -> Option<Contract
     }
 }
 
-fn safe_chain_profile(chain_id: u64) -> Option<(&'static str, &'static str, &'static str)> {
+pub(crate) fn safe_chain_profile(chain_id: u64) -> Option<(&'static str, &'static str, &'static str)> {
     match chain_id {
         1 => Some(("Ethereum", "ETH", SAFE_V150_SINGLETON_HEX)),
         8453 => Some(("Base", "ETH", SAFE_V150_SAFE_L2_HEX)),
@@ -1619,14 +2009,46 @@ fn safe_deploy_review(
     }
 }
 
+/// Keystone `eth-signature` 的末字节 `v` 换算（与 `open-ledger-ur` 保持一致）：
+/// - typed transaction（`data-type=4` 或首字节 `<= 0x7f`）：`yParity`（0/1）；
+/// - legacy 交易（`data-type=1`）：带 `chain_id` 且 EIP-155 形式装得进 1 字节时用
+///   `chain_id * 2 + 35 + recovery_id`，否则退回 `27 + recovery_id`；
+/// - 个人消息（`data-type=3`）：`27 + recovery_id`。
+fn ur_signature_v(
+    ur_data_type: Option<u8>,
+    sign: &Option<SignKind>,
+    ur_chain_id: Option<u32>,
+    recovery_id: u8,
+) -> u8 {
+    if ur_data_type == Some(UR_DATA_TYPE_TYPED_TRANSACTION) {
+        return recovery_id;
+    }
+    if let Some(SignKind::Transaction { typed: true, .. }) = sign {
+        return recovery_id;
+    }
+    if ur_data_type == Some(UR_DATA_TYPE_TRANSACTION) {
+        if let Some(chain_id) = ur_chain_id {
+            let eip155 = u64::from(chain_id) * 2 + 35 + u64::from(recovery_id);
+            if let Ok(v) = u8::try_from(eip155) {
+                return v;
+            }
+        }
+    }
+    27 + recovery_id
+}
+
 fn transaction_review(
     address: &str,
     path: &[u32],
     bytes: &[u8],
     typed: bool,
+    fallback_chain_id: Option<u32>,
     crypto: &dyn HostCrypto,
 ) -> Option<ReviewRequest> {
-    let parsed = parse_tx(bytes, typed)?;
+    let mut parsed = parse_tx(bytes, typed)?;
+    if parsed.chain_id.is_none() {
+        parsed.chain_id = fallback_chain_id.map(u64::from);
+    }
     let digest = crypto.keccak256(bytes);
 
     match parse_safe_deployment(&parsed, crypto) {
@@ -1813,9 +2235,44 @@ fn personal_review(
     address: &str,
     path: &[u32],
     message: &[u8],
+    wire: Wire,
     crypto: &dyn HostCrypto,
 ) -> ReviewRequest {
     let digest = personal_digest(message, crypto);
+    let is_opaque_binary = wire == Wire::Ur && std::str::from_utf8(message).is_err();
+    let mut fields = vec![
+        Field {
+            label_key: "review.field.message".into(),
+            value: FieldValue::Text {
+                value: String::from_utf8_lossy(message).into_owned(),
+            },
+        },
+        Field {
+            label_key: "review.field.message_hex".into(),
+            value: FieldValue::Bytes {
+                value: message.to_vec(),
+            },
+        },
+    ];
+    let mut risks = Vec::new();
+    let parse_status = if is_opaque_binary {
+        // I15.4：不可读的二进制 personal message（data-type=3）必须展示摘要并标 Critical。
+        fields.push(Field {
+            label_key: "review.field.hash".into(),
+            value: FieldValue::Text {
+                value: format!("0x{}", hex_lower(&digest)),
+            },
+        });
+        risks.push(Risk {
+            code: RISK_BINARY_MESSAGE.into(),
+            severity: RiskLevel::Critical,
+            parameters: Vec::new(),
+            source: RiskSource::Module,
+        });
+        ParseStatus::Partial
+    } else {
+        ParseStatus::Complete
+    };
     ReviewRequest {
         document: ReviewDocument {
             operation: OperationKind::Message,
@@ -1826,23 +2283,10 @@ fn personal_review(
             account: Some(format!("0x{address}")),
             sections: vec![ReviewSection {
                 title_key: "review.section.message".into(),
-                fields: vec![
-                    Field {
-                        label_key: "review.field.message".into(),
-                        value: FieldValue::Text {
-                            value: String::from_utf8_lossy(message).into_owned(),
-                        },
-                    },
-                    Field {
-                        label_key: "review.field.message_hex".into(),
-                        value: FieldValue::Bytes {
-                            value: message.to_vec(),
-                        },
-                    },
-                ],
+                fields,
             }],
-            risks: vec![],
-            parse_status: ParseStatus::Complete,
+            risks,
+            parse_status,
         },
         action: ReviewAction::Sign(SignPlan::single(SignOperation {
             operation_id: 1,
@@ -1872,12 +2316,18 @@ impl ChainApp for EthereumModule {
         match event {
             Event::Wire {
                 exchange_id,
+                wire: Wire::Ur,
                 payload,
-                ..
+            } => self.handle_ur(exchange_id, &payload),
+            Event::Wire {
+                exchange_id,
+                wire: Wire::LedgerApdu,
+                payload,
             } => match self.stage {
-                Stage::Idle | Stage::CollectingPersonal | Stage::CollectingTx => {
-                    self.handle_apdu(exchange_id, &payload)
-                }
+                Stage::Idle
+                | Stage::CollectingPersonal
+                | Stage::CollectingTx
+                | Stage::CollectingEip712 => self.handle_apdu(exchange_id, &payload),
                 _ => Err(AppError::InvalidEvent("busy".into())),
             },
             Event::ServiceResult { result, .. } => self.handle_service_result(result, crypto),
@@ -1885,7 +2335,10 @@ impl ChainApp for EthereumModule {
             Event::Delivered { .. } => {
                 // 多块收集还在进行：本轮的 9000 已送出，但不能结束会话，
                 // 否则下一块无处可去。
-                if matches!(self.stage, Stage::CollectingPersonal | Stage::CollectingTx) {
+                if matches!(
+                    self.stage,
+                    Stage::CollectingPersonal | Stage::CollectingTx | Stage::CollectingEip712
+                ) {
                     return Ok(Effect::AwaitInput);
                 }
                 Ok(Effect::Finished {
@@ -1895,6 +2348,7 @@ impl ChainApp for EthereumModule {
             Event::Cancel { .. } => {
                 self.pending = None;
                 self.tx = None;
+                self.eip712 = None;
                 self.stage = Stage::Idle;
                 Ok(Effect::Finished {
                     status: FinishStatus::Cancelled,
@@ -1911,6 +2365,7 @@ impl ChainApp for EthereumModule {
         self.pending = None;
         // I9：锁定/断连时不得留下半条交易或消息的缓冲。
         self.tx = None;
+        self.eip712 = None;
         self.local = None;
         self.stage = Stage::Idle;
     }
@@ -1938,22 +2393,39 @@ pub fn descriptor() -> AppDescriptor {
             public_key_format: chain_app_api::PublicKeyFormat::Secp256k1Uncompressed65,
             private_key_export: Some(chain_app_api::PrivateKeyExportFormat::Hex0xPrefix),
         }),
-        protocol_profiles: vec![chain_app_api::ProtocolProfile {
-            name: "Ethereum".into(),
-            version: "1.10.3".into(),
-            wire: Wire::LedgerApdu,
-            supported: vec![
-                "E0 02 GET_PUBLIC_KEY".into(),
-                "E0 04 SIGN_ETH_TRANSACTION".into(),
-                "E0 08 SIGN_PERSONAL_MESSAGE".into(),
-                "E0 0C SIGN_EIP_712 (V0)".into(),
-            ],
-            unsupported: vec!["E0 0C V1 streaming".into()],
-            vector_sources: vec![
-                "spec/apdu + tool/e2e/tests/{ble_regression,sign_message,sign_transaction,sign_eip712}.py"
-                    .into(),
-            ],
-        }],
+        protocol_profiles: vec![
+            chain_app_api::ProtocolProfile {
+                name: "Ethereum".into(),
+                version: "1.10.3".into(),
+                wire: Wire::LedgerApdu,
+                supported: vec![
+                    "E0 02 GET_PUBLIC_KEY".into(),
+                    "E0 04 SIGN_ETH_TRANSACTION".into(),
+                    "E0 08 SIGN_PERSONAL_MESSAGE".into(),
+                    "E0 0C SIGN_EIP_712 (V0 & V1)".into(),
+                    "E0 1A EIP712_SEND_STRUCT_DEF".into(),
+                    "E0 1C EIP712_SEND_STRUCT_IMPL".into(),
+                    "E0 1E EIP712_SEND_FILTERING".into(),
+                ],
+                unsupported: vec![],
+                vector_sources: vec![
+                    "spec/apdu + tool/e2e/tests/{ble_regression,sign_message,sign_transaction,sign_eip712}.py"
+                        .into(),
+                ],
+            },
+            chain_app_api::ProtocolProfile {
+                name: "Keystone".into(),
+                version: "1.0.0".into(),
+                wire: Wire::Ur,
+                supported: vec![
+                    "eth-sign-request (data-type 1 legacy tx)".into(),
+                    "eth-sign-request (data-type 3 personal message)".into(),
+                    "eth-sign-request (data-type 4 typed tx)".into(),
+                ],
+                unsupported: vec!["eth-sign-request (data-type 2 EIP-712 typed data)".into()],
+                vector_sources: vec!["crates/chain-app-ethereum/tests/ur.rs".into()],
+            },
+        ],
         account_profiles: vec![chain_app_api::AccountProfile {
             network: "Ethereum".into(),
             account_type: "default".into(),
