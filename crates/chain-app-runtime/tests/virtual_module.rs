@@ -25,6 +25,7 @@ const DIGEST: [u8; 32] = [0x11; 32];
 struct RecordingKeys {
     public_key_calls: Mutex<Vec<PublicKeyRequest>>,
     sign_calls: Mutex<Vec<SignOperation>>,
+    sign_auths: Mutex<Vec<SignAuthorization>>,
 }
 
 impl KeyService for RecordingKeys {
@@ -38,9 +39,10 @@ impl KeyService for RecordingKeys {
 
     fn sign(
         &self,
-        _auth: &SignAuthorization,
+        auth: &SignAuthorization,
         operation: &SignOperation,
     ) -> Result<Signature, HostError> {
+        self.sign_auths.lock().unwrap().push(auth.clone());
         self.sign_calls.lock().unwrap().push(operation.clone());
         Ok(Signature {
             operation_id: operation.operation_id,
@@ -792,4 +794,56 @@ fn switch_vault_drops_sessions_and_approvals() {
     assert_eq!(keys.sign_calls.lock().unwrap().len(), 0);
     // 旧金库的待批准请求不再计数。
     assert_eq!(runtime.pending_reviews(), 0);
+
+    // 切换后新开的审批必须绑定到真实的新金库 ID（vault-b）。
+    let (session_b, _) = runtime.open_app("openledger.virtual").unwrap();
+    let review_b = submit_sign(&mut runtime, session_b);
+    let reply = runtime
+        .resolve_review(session_b, review_b, ReviewDecision::Approve)
+        .unwrap();
+    assert!(matches!(reply, RuntimeReply::Emit { .. }));
+    let auths = keys.sign_auths.lock().unwrap();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].vault, "vault-b");
+}
+
+#[test]
+fn finished_operation_keeps_session_reusable_and_resets_input_budget() {
+    let keys = Arc::new(RecordingKeys::default());
+    let mut runtime = Runtime::new(
+        "vault-a",
+        Default::default(),
+        keys,
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
+        Box::new(MemoryStorage::default()),
+    );
+    runtime
+        .register_module(
+            Arc::new(VirtualFactory {
+                module_id: "openledger.virtual".into(),
+            }),
+            &policy(),
+        )
+        .unwrap();
+    let (session, _) = runtime.open_app("openledger.virtual").unwrap();
+
+    // 连续执行两笔完整操作（Emit → Delivered → Finished），无需重开会话。
+    for _ in 0..2 {
+        let reply = runtime
+            .submit_wire(session, Wire::LedgerApdu, vec![0x01])
+            .unwrap();
+        let exchange_id = match reply {
+            RuntimeReply::Emit { exchange_id, .. } => exchange_id,
+            other => panic!("expected emit, got {other:?}"),
+        };
+        let done = runtime
+            .delivery_result(session, exchange_id, DeliveryAck::Acknowledged)
+            .unwrap();
+        assert!(matches!(
+            done,
+            RuntimeReply::Finished {
+                status: FinishStatus::Delivered
+            }
+        ));
+    }
 }

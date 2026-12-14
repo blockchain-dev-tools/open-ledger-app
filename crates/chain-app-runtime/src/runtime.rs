@@ -24,6 +24,9 @@ pub enum RuntimeError {
     Approval(#[from] ApprovalError),
     #[error(transparent)]
     App(#[from] AppError),
+    #[cfg(feature = "wasm")]
+    #[error(transparent)]
+    Wasm(#[from] crate::wasm::WasmError),
     #[error("unknown module {0}")]
     UnknownModule(String),
     #[error("unknown session")]
@@ -135,6 +138,27 @@ impl Runtime {
         Ok(())
     }
 
+    /// 编译并注册一个独立的 `.wasm` 链模块（模式 L2）。
+    #[cfg(feature = "wasm")]
+    pub fn register_wasm_module(
+        &mut self,
+        wasm_bytes: &[u8],
+        policy: &CapabilitySet,
+    ) -> Result<AppDescriptor, RuntimeError> {
+        let factory = crate::wasm::WasmModuleFactory::from_bytes(
+            wasm_bytes,
+            self.crypto.clone(),
+            self.budget.clone(),
+        )
+        .map_err(|err| match err {
+            crate::wasm::WasmError::FuelExhausted => RuntimeError::BudgetExceeded("wasm fuel"),
+            other => RuntimeError::Wasm(other),
+        })?;
+        let descriptor = factory.describe();
+        self.register_module(Arc::new(factory), policy)?;
+        Ok(descriptor)
+    }
+
     pub fn list_apps(&self) -> Vec<AppDescriptor> {
         self.registry.list()
     }
@@ -166,7 +190,8 @@ impl Runtime {
             epoch: self.epoch,
             granted: granted.clone(),
             public_config: Vec::new(),
-        })?;
+        })
+        .map_err(map_app_error)?;
         self.sessions.insert(
             session_id,
             Session {
@@ -381,7 +406,7 @@ impl Runtime {
                     .sessions
                     .get_mut(&session_id)
                     .ok_or(RuntimeError::UnknownSession)?;
-                session.app.step(event, crypto)?
+                session.app.step(event, crypto).map_err(map_app_error)?
             };
             match effect {
                 Effect::NeedPublicKey {
@@ -454,7 +479,13 @@ impl Runtime {
                     payload,
                 } => return Ok(RuntimeReply::LocalReply { request_id, payload }),
                 Effect::Finished { status } => {
-                    self.session_mut(session_id)?.finished = true;
+                    // 单次操作完成：归零本笔操作的输入预算并清理挂起状态，
+                    // 保持应用会话存活以支持跨命令上下文（如 ERC-20 元数据）。
+                    // 仅在投递失败或显式 close/lock/switch_vault 时终止会话。
+                    let session = self.session_mut(session_id)?;
+                    session.accumulated_input = 0;
+                    session.pending_review = None;
+                    session.awaiting_delivery = None;
                     return Ok(RuntimeReply::Finished { status });
                 }
                 Effect::AwaitInput => return Ok(RuntimeReply::AwaitInput),
@@ -648,4 +679,14 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+fn map_app_error(err: AppError) -> RuntimeError {
+    #[cfg(feature = "wasm")]
+    if let AppError::Internal(ref msg) = err {
+        if msg == crate::wasm::WASM_FUEL_ERROR {
+            return RuntimeError::BudgetExceeded("wasm fuel");
+        }
+    }
+    RuntimeError::App(err)
 }
