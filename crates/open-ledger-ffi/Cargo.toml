@@ -36,7 +36,9 @@ tron = ["dep:chain-app-tron"]
 sui = ["dep:chain-app-sui"]
 near = ["dep:chain-app-near"]
 ton = ["dep:chain-app-ton"]
+wasm = ["chain-app-runtime/wasm"]
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
 k256 = { workspace = true }
+wat = { workspace = true }

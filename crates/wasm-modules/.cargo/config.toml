@@ -1,0 +1,3 @@
+[target.wasm32-unknown-unknown]
+# 256 KiB stack so ~1.75 MiB of the 2 MiB linear memory cap remains available for heap.
+rustflags = ["-C", "link-arg=-zstack-size=262144"]

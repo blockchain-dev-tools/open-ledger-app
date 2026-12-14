@@ -1,0 +1,11 @@
+[package]
+name = "chain-wasm-near"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chain-app-wasm-guest = { path = "../../chain-app-wasm-guest" }
+chain-app-near = { path = "../../chain-app-near" }

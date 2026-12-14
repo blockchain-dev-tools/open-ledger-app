@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
+exclude = ["wasm-modules"]
 members = [
     "open-ledger-crypto",
     "open-ledger-biz",
     "open-ledger-ur",
     "open-ledger-ffi",
     "chain-app-api",
+    "chain-app-wasm-guest",
     "chain-app-runtime",
     "chain-app-ethereum",
     "chain-app-bitcoin",
@@ -52,3 +54,5 @@ thiserror = "1"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 zeroize = "1"
+wasmi = "2"
+wat = "1"
