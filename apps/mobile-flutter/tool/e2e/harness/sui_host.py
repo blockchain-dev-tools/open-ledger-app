@@ -87,7 +87,7 @@ def drive(
         ble.send(apdu.apdu(apdu.CLA_SUI, ins, 0x00, 0x00, frame.data))
         if last and review:
             return None, SW_SUCCESS
-        data, sw = ble.recv(timeout=timeout)
+        data, sw = parse_response(ble.recv(timeout=timeout))
         if sw != SW_SUCCESS:
             return None, sw
         instruction = data[0]

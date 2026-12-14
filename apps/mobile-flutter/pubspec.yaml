@@ -79,6 +79,9 @@ flutter:
     - assets/fonts/OFL.txt
     - assets/icons/chains/
     - assets/icons/brand/
+    # Mode L2 chain modules, copied here by scripts/build_and_install*.sh from
+    # crates/wasm-modules/target/... (the .wasm files themselves are ignored).
+    - assets/wasm/
 
   # CJK fallback (subsetted Noto Sans CJK SC, see tool/gallery/fonts/).
   # Latin stays on engine Roboto; this only supplies glyphs Roboto lacks,

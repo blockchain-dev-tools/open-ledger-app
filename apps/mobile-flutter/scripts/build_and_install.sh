@@ -53,6 +53,9 @@ BUILD_ONLY=false
 INSTALL_ONLY=false
 CHECK_ONLY=false
 LAUNCH=false
+CHAIN_HOST_MODE="native"
+CHAIN_HOST_MODE_EXPLICIT=false
+RUST_WASM_ONLY=false
 
 usage() {
   cat <<'EOF'
@@ -68,6 +71,12 @@ usage() {
   --install-only    仅安装已存在的 APK（执行设备预检），不构建
   --check-only      仅执行设备预检并退出（0=通过，非 0=失败）
   --launch          安装后 force-stop 并冷启动应用
+  --chain-host-mode <native|wasm>
+                    链宿主后端（默认 native）。wasm 时传入
+                    --dart-define=CHAIN_HOST_MODE=wasm，从 assets/wasm/ 动态装载
+                    7 链 .wasm 模块（模式 L2，见 D-022 §5.2）
+  --rust-wasm-only  纯 L2：Rust 侧用 --no-default-features --features wasm 编译，
+                    不内嵌任何原生链模块（隐含 --chain-host-mode wasm）
   --help            显示本帮助
 EOF
 }
@@ -84,10 +93,24 @@ while [[ $# -gt 0 ]]; do
     --install-only) INSTALL_ONLY=true; shift ;;
     --check-only)  CHECK_ONLY=true; shift ;;
     --launch)      LAUNCH=true; shift ;;
+    --chain-host-mode) CHAIN_HOST_MODE="$2"; CHAIN_HOST_MODE_EXPLICIT=true; shift 2 ;;
+    --rust-wasm-only)  RUST_WASM_ONLY=true; shift ;;
     --help)        usage; exit 0 ;;
     *)             fail_echo "未知参数: $1"; usage >&2; exit 1 ;;
   esac
 done
+
+# ─── 链宿主模式校验 ─────────────────────────────────────────────────────────
+if [[ "$RUST_WASM_ONLY" == true && "$CHAIN_HOST_MODE_EXPLICIT" == false ]]; then
+  CHAIN_HOST_MODE="wasm"
+fi
+case "$CHAIN_HOST_MODE" in
+  native|wasm) ;;
+  *) fail_echo "--chain-host-mode 只接受 native 或 wasm（收到: $CHAIN_HOST_MODE）"; exit 1 ;;
+esac
+if [[ "$RUST_WASM_ONLY" == true && "$CHAIN_HOST_MODE" != "wasm" ]]; then
+  fail "--rust-wasm-only 是纯 L2 构建（不含原生链模块），不能与 --chain-host-mode native 同时使用。"
+fi
 
 # ─── 默认分支：当前分支，detached 时回退 main ───────────────────────────────
 if [[ -z "$BRANCH" ]]; then
@@ -119,10 +142,10 @@ if [[ "$INSTALL_ONLY" == true ]]; then MODE="install-only"; fi
 if [[ "$CHECK_ONLY" == true ]]; then MODE="check-only"; fi
 
 # ─── 派生步骤开关 ───────────────────────────────────────────────────────────
-DO_PULL=false; DO_RUST=false; DO_APK=false; DO_INSTALL=false; DO_PREFLIGHT=false
+DO_PULL=false; DO_RUST=false; DO_WASM=false; DO_APK=false; DO_INSTALL=false; DO_PREFLIGHT=false
 case "$MODE" in
-  full)         DO_PULL=true; DO_RUST=true; DO_APK=true; DO_INSTALL=true; DO_PREFLIGHT=true ;;
-  build-only)   DO_PULL=true; DO_RUST=true; DO_APK=true ;;
+  full)         DO_PULL=true; DO_RUST=true; DO_WASM=true; DO_APK=true; DO_INSTALL=true; DO_PREFLIGHT=true ;;
+  build-only)   DO_PULL=true; DO_RUST=true; DO_WASM=true; DO_APK=true ;;
   install-only) DO_INSTALL=true; DO_PREFLIGHT=true ;;
   check-only)   DO_PREFLIGHT=true ;;
 esac
@@ -148,6 +171,11 @@ check_prereqs() {
       | grep -q "aarch64-linux-android" \
       || fail "Rust target 'aarch64-linux-android' 未安装。运行: rustup target add aarch64-linux-android"
   fi
+  if [[ "$DO_WASM" == true ]]; then
+    rustup target list --installed 2>/dev/null \
+      | grep -q "wasm32-unknown-unknown" \
+      || fail "Rust target 'wasm32-unknown-unknown' 未安装。运行: rustup target add wasm32-unknown-unknown"
+  fi
   ok "前置工具检查通过"
 }
 
@@ -172,8 +200,16 @@ do_rust() {
   source "$FLUTTER_DIR/scripts/android-env.sh"
   info "NDK: ${OPEN_LEDGER_NDK}"
 
+  # 始终编入 wasm feature（L2 装载器），运行时是否启用由 CHAIN_HOST_MODE 决定；
+  # --rust-wasm-only 则走纯 L2：不内嵌任何原生链模块。
+  local -a features=(--features wasm)
+  if [[ "$RUST_WASM_ONLY" == true ]]; then
+    features=(--no-default-features --features wasm)
+  fi
+
   cargo build --manifest-path "$REPO_ROOT/crates/Cargo.toml" \
-    --target aarch64-linux-android --release \
+    -p open-ledger-ffi \
+    --target aarch64-linux-android --release "${features[@]}" \
     || fail "Rust 编译失败，请检查 NDK 配置"
 
   local so_src="$REPO_ROOT/crates/target/aarch64-linux-android/release/libopen_ledger_crypto.so"
@@ -183,17 +219,36 @@ do_rust() {
   ok "Rust SDK 编译完成，.so 已复制到 jniLibs/arm64-v8a/"
 }
 
+# ─── 7 链 WASM 模块（模式 L2 资产）──────────────────────────────────────────
+do_wasm() {
+  info "构建 7 链 WASM 模块 (wasm32-unknown-unknown)..."
+  bash "$REPO_ROOT/scripts/build_wasm_modules.sh" || fail "WASM 模块构建失败"
+
+  local out_dir="$REPO_ROOT/crates/wasm-modules/target/wasm32-unknown-unknown/release"
+  local dst="$FLUTTER_DIR/assets/wasm"
+  mkdir -p "$dst"
+  local chain
+  for chain in ethereum bitcoin solana tron sui near ton; do
+    [[ -f "$out_dir/chain_wasm_${chain}.wasm" ]] \
+      || fail "缺少 WASM 产物: $out_dir/chain_wasm_${chain}.wasm"
+    cp "$out_dir/chain_wasm_${chain}.wasm" "$dst/"
+  done
+  ok "7 个 WASM 模块已复制到 assets/wasm/"
+}
+
 # ─── Flutter APK 构建 ───────────────────────────────────────────────────────
 do_apk() {
-  info "构建 Flutter APK ($BUILD_MODE)..."
+  info "构建 Flutter APK ($BUILD_MODE, chain-host=$CHAIN_HOST_MODE)..."
   # --no-version-check 为必需：否则 flutter 会因自身 SDK 的 gitee git fetch --tags 永久挂起
   flutter --no-version-check --suppress-analytics pub get \
     || fail "flutter pub get 失败"
   if [[ "$RELEASE" == true ]]; then
     flutter --no-version-check --suppress-analytics build apk --release \
+      --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE" \
       || fail "Flutter release 构建失败"
   else
     flutter --no-version-check --suppress-analytics build apk --debug \
+      --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE" \
       || fail "Flutter debug 构建失败"
   fi
   ok "APK 构建成功: $APK_PATH"
@@ -394,11 +449,14 @@ preflight_device() {
 # ─── 打印横幅与汇总 ─────────────────────────────────────────────────────────
 print_banner() {
   case "$MODE" in
-    full)         info "模式：完整部署（pull → rust → apk → 预检 → 安装）" ;;
-    build-only)   info "模式：仅构建（pull → rust → apk）" ;;
+    full)         info "模式：完整部署（pull → rust → wasm → apk → 预检 → 安装）" ;;
+    build-only)   info "模式：仅构建（pull → rust → wasm → apk）" ;;
     install-only) info "模式：仅安装（预检 → 安装现有 APK）" ;;
     check-only)   info "模式：仅设备预检" ;;
   esac
+  local rust_note=""
+  if [[ "$RUST_WASM_ONLY" == true ]]; then rust_note=", rust=pure-L2"; fi
+  info "链宿主: $CHAIN_HOST_MODE$rust_note"
 }
 
 print_summary() {
@@ -410,6 +468,9 @@ print_summary() {
     check-only) info "设备: $SELECTED_DEV" ;;
   esac
   info "模式: $MODE ($BUILD_MODE)"
+  local rust_note=""
+  if [[ "$RUST_WASM_ONLY" == true ]]; then rust_note=" (pure L2)"; fi
+  info "链宿主: $CHAIN_HOST_MODE$rust_note"
 }
 
 # ─── 主流程 ──────────────────────────────────────────────────────────────────
@@ -422,6 +483,7 @@ if [[ "$DO_PULL" == true ]]; then do_pull; fi
 if [[ "$MODE" == full ]]; then preflight_device; fi
 
 if [[ "$DO_RUST" == true ]]; then do_rust; fi
+if [[ "$DO_WASM" == true ]]; then do_wasm; fi
 if [[ "$DO_APK" == true ]]; then do_apk; fi
 
 case "$MODE" in

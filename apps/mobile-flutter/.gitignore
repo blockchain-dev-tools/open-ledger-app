@@ -39,6 +39,9 @@ migrate_working_dir/
 # Native .so built from ../../crates — copied by scripts/build_and_install.sh, not committed
 android/app/src/main/jniLibs/
 
+# Mode L2 chain modules are build outputs (../../scripts/build_wasm_modules.sh)
+assets/wasm/*.wasm
+
 # Symbolication related
 app.*.symbols
 

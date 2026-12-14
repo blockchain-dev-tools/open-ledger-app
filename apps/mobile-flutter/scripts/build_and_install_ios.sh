@@ -64,6 +64,9 @@ MODE_EXPLICIT=""   # release | debug | ""（未显式指定时按运行模式取
 RUN_ATTACHED=false
 BUILD_ONLY=false
 CHECK_ONLY=false
+CHAIN_HOST_MODE="native"
+CHAIN_HOST_MODE_EXPLICIT=false
+RUST_WASM_ONLY=false
 
 usage() {
   cat <<'EOF'
@@ -79,6 +82,12 @@ usage() {
   --run             安装并附加调试会话（flutter run，支持热重载；未指定模式时按 debug 构建）
   --build-only      仅拉取 + 构建，不安装、不执行设备预检
   --check-only      仅执行设备/工具链预检并退出（0=通过，非 0=失败）
+  --chain-host-mode <native|wasm>
+                    链宿主后端（默认 native）。wasm 时传入
+                    --dart-define=CHAIN_HOST_MODE=wasm，从 assets/wasm/ 动态装载
+                    7 链 .wasm 模块（模式 L2，见 D-022 §5.2）
+  --rust-wasm-only  纯 L2：Rust 侧用 --no-default-features --features wasm 编译，
+                    不内嵌任何原生链模块（隐含 --chain-host-mode wasm）
   --help            显示本帮助
 
 默认 release：iOS 14+ 只允许由 Flutter 工具链 / Xcode 拉起 debug 版 Flutter App，
@@ -106,10 +115,24 @@ while [[ $# -gt 0 ]]; do
     --run)         RUN_ATTACHED=true; shift ;;
     --build-only)  BUILD_ONLY=true; shift ;;
     --check-only)  CHECK_ONLY=true; shift ;;
+    --chain-host-mode) CHAIN_HOST_MODE="$2"; CHAIN_HOST_MODE_EXPLICIT=true; shift 2 ;;
+    --rust-wasm-only)  RUST_WASM_ONLY=true; shift ;;
     --help)        usage; exit 0 ;;
     *)             fail_echo "未知参数: $1"; usage >&2; exit 1 ;;
   esac
 done
+
+# ─── 链宿主模式校验 ─────────────────────────────────────────────────────────
+if [[ "$RUST_WASM_ONLY" == true && "$CHAIN_HOST_MODE_EXPLICIT" == false ]]; then
+  CHAIN_HOST_MODE="wasm"
+fi
+case "$CHAIN_HOST_MODE" in
+  native|wasm) ;;
+  *) fail_echo "--chain-host-mode 只接受 native 或 wasm（收到: $CHAIN_HOST_MODE）"; exit 1 ;;
+esac
+if [[ "$RUST_WASM_ONLY" == true && "$CHAIN_HOST_MODE" != "wasm" ]]; then
+  fail "--rust-wasm-only 是纯 L2 构建（不含原生链模块），不能与 --chain-host-mode native 同时使用。"
+fi
 
 # ─── 默认分支：当前分支，detached 时回退 main ───────────────────────────────
 if [[ -z "$BRANCH" ]]; then
@@ -144,12 +167,12 @@ else
 fi
 
 # ─── 派生步骤开关 ───────────────────────────────────────────────────────────
-DO_PULL=false; DO_RUST=false; DO_PUB=false; DO_POD=false
+DO_PULL=false; DO_RUST=false; DO_WASM=false; DO_PUB=false; DO_POD=false
 DO_BUILD=false; DO_INSTALL=false; DO_RUN=false; DO_PREFLIGHT=false
 case "$MODE" in
-  full)       DO_PULL=true; DO_RUST=true; DO_PUB=true; DO_POD=true; DO_INSTALL=true; DO_PREFLIGHT=true ;;
-  run)        DO_PULL=true; DO_RUST=true; DO_PUB=true; DO_POD=true; DO_RUN=true; DO_PREFLIGHT=true ;;
-  build-only) DO_PULL=true; DO_RUST=true; DO_PUB=true; DO_POD=true; DO_BUILD=true ;;
+  full)       DO_PULL=true; DO_RUST=true; DO_WASM=true; DO_PUB=true; DO_POD=true; DO_INSTALL=true; DO_PREFLIGHT=true ;;
+  run)        DO_PULL=true; DO_RUST=true; DO_WASM=true; DO_PUB=true; DO_POD=true; DO_RUN=true; DO_PREFLIGHT=true ;;
+  build-only) DO_PULL=true; DO_RUST=true; DO_WASM=true; DO_PUB=true; DO_POD=true; DO_BUILD=true ;;
   check-only) DO_PREFLIGHT=true ;;
 esac
 
@@ -191,6 +214,11 @@ check_prereqs() {
     [[ -n "$sysroot" && -d "$sysroot/lib/rustlib/aarch64-apple-ios" ]] \
       || fail "Rust target 'aarch64-apple-ios' 未安装。运行: rustup target add aarch64-apple-ios"
   fi
+  if [[ "$DO_WASM" == true ]]; then
+    rustup target list --installed 2>/dev/null \
+      | grep -q "wasm32-unknown-unknown" \
+      || fail "Rust target 'wasm32-unknown-unknown' 未安装。运行: rustup target add wasm32-unknown-unknown"
+  fi
   ok "前置工具检查通过"
 }
 
@@ -211,8 +239,14 @@ do_pull() {
 # ─── Rust 交叉编译（aarch64-apple-ios 静态库）────────────────────────────────
 do_rust() {
   info "编译 Rust SDK (aarch64-apple-ios)..."
+  # 始终编入 wasm feature（L2 装载器）；--rust-wasm-only 构建纯 L2，不内嵌原生链模块。
+  local -a features=(--features wasm)
+  if [[ "$RUST_WASM_ONLY" == true ]]; then
+    features=(--no-default-features --features wasm)
+  fi
   cargo build --locked --manifest-path "$REPO_ROOT/crates/Cargo.toml" \
-    --target aarch64-apple-ios --release \
+    -p open-ledger-ffi \
+    --target aarch64-apple-ios --release "${features[@]}" \
     || fail "Rust 编译失败"
 
   local a_src="$REPO_ROOT/crates/target/aarch64-apple-ios/release/libopen_ledger_crypto.a"
@@ -220,6 +254,23 @@ do_rust() {
   [[ -f "$a_src" ]] || fail "未找到静态库: $a_src"
   cp "$a_src" "$a_dst"
   ok "Rust SDK 编译完成，libopen_ledger_crypto.a 已复制到 ios/"
+}
+
+# ─── 7 链 WASM 模块（模式 L2 资产）──────────────────────────────────────────
+do_wasm() {
+  info "构建 7 链 WASM 模块 (wasm32-unknown-unknown)..."
+  bash "$REPO_ROOT/scripts/build_wasm_modules.sh" || fail "WASM 模块构建失败"
+
+  local out_dir="$REPO_ROOT/crates/wasm-modules/target/wasm32-unknown-unknown/release"
+  local dst="$FLUTTER_DIR/assets/wasm"
+  mkdir -p "$dst"
+  local chain
+  for chain in ethereum bitcoin solana tron sui near ton; do
+    [[ -f "$out_dir/chain_wasm_${chain}.wasm" ]] \
+      || fail "缺少 WASM 产物: $out_dir/chain_wasm_${chain}.wasm"
+    cp "$out_dir/chain_wasm_${chain}.wasm" "$dst/"
+  done
+  ok "7 个 WASM 模块已复制到 assets/wasm/"
 }
 
 # ─── Flutter 依赖与 CocoaPods ───────────────────────────────────────────────
@@ -250,8 +301,10 @@ do_pod() {
 
 # ─── 构建 ────────────────────────────────────────────────────────────────────
 do_build() {
-  info "构建 iOS 应用 ($BUILD_MODE)..."
-  flutter_cmd build ios "--$BUILD_MODE" || fail "Flutter iOS 构建失败"
+  info "构建 iOS 应用 ($BUILD_MODE, chain-host=$CHAIN_HOST_MODE)..."
+  flutter_cmd build ios "--$BUILD_MODE" \
+    --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE" \
+    || fail "Flutter iOS 构建失败"
   ok "构建成功: $FLUTTER_DIR/build/ios/iphoneos/Runner.app"
 }
 
@@ -276,7 +329,8 @@ do_install() {
 # ─── 附加调试运行（构建 + 安装 + 启动 + 热重载）──────────────────────────────
 do_run() {
   info "构建、安装并附加调试会话 ($SELECTED_DEV)..."
-  flutter_cmd run -d "$SELECTED_DEV" "--$BUILD_MODE"
+  flutter_cmd run -d "$SELECTED_DEV" "--$BUILD_MODE" \
+    --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE"
 }
 
 # ─── iOS 设备枚举（仅真机；输出 id<TAB>name<TAB>sdk）────────────────────────
@@ -361,12 +415,15 @@ preflight_device() {
 # ─── 打印横幅与汇总 ─────────────────────────────────────────────────────────
 print_banner() {
   case "$MODE" in
-    full)       info "模式：完整部署（pull → rust → pub get → pod install → 构建 + 安装）" ;;
-    run)        info "模式：附加调试（pull → rust → pub get → pod install → flutter run）" ;;
-    build-only) info "模式：仅构建（pull → rust → pub get → pod install → build）" ;;
+    full)       info "模式：完整部署（pull → rust → wasm → pub get → pod install → 构建 + 安装）" ;;
+    run)        info "模式：附加调试（pull → rust → wasm → pub get → pod install → flutter run）" ;;
+    build-only) info "模式：仅构建（pull → rust → wasm → pub get → pod install → build）" ;;
     check-only) info "模式：仅设备/工具链预检" ;;
   esac
   info "构建模式: $BUILD_MODE"
+  local rust_note=""
+  if [[ "$RUST_WASM_ONLY" == true ]]; then rust_note=", rust=pure-L2"; fi
+  info "链宿主: $CHAIN_HOST_MODE$rust_note"
 }
 
 print_summary() {
@@ -378,6 +435,9 @@ print_summary() {
     check-only) info "设备: ${SELECTED_NAME:-$SELECTED_DEV} ($SELECTED_DEV)" ;;
   esac
   info "模式: $MODE ($BUILD_MODE)"
+  local rust_note=""
+  if [[ "$RUST_WASM_ONLY" == true ]]; then rust_note=" (pure L2)"; fi
+  info "链宿主: $CHAIN_HOST_MODE$rust_note"
 }
 
 # ─── 主流程 ──────────────────────────────────────────────────────────────────
@@ -390,6 +450,7 @@ if [[ "$DO_PULL" == true ]]; then do_pull; fi
 if [[ "$MODE" == full || "$MODE" == run ]]; then preflight_device; fi
 
 if [[ "$DO_RUST" == true ]]; then do_rust; fi
+if [[ "$DO_WASM" == true ]]; then do_wasm; fi
 if [[ "$DO_PUB" == true ]]; then do_pub; fi
 if [[ "$DO_POD" == true ]]; then do_pod; fi
 if [[ "$DO_BUILD" == true ]]; then do_build; fi

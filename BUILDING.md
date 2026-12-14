@@ -70,6 +70,14 @@ unzip -l apps/mobile-flutter/build/app/outputs/flutter-apk/app-debug.apk \
   | rg 'lib/arm64-v8a/libopen_ledger_crypto.so'
 ```
 
+Mode L2 (workspace decision D-022 §5.2) packages the seven chain modules as `.wasm`
+assets instead of linking them in. The device scripts build them first
+(`scripts/build_wasm_modules.sh`) and copy them into the ignored
+`apps/mobile-flutter/assets/wasm/`; `--chain-host-mode wasm` switches the runtime to
+load them, and `--rust-wasm-only` builds a native library without any statically
+compiled chain module. `unzip -l <apk> | rg 'assets/wasm/'` should list all seven
+files. See [apps/mobile-flutter/scripts/README.md](apps/mobile-flutter/scripts/README.md).
+
 Outputs, local SDK properties and signing keys are generated locally and must stay out of Git. The Android Gradle wrapper launchers/JAR are not tracked in this snapshot; Flutter's build tooling prepares wrapper support when needed. A fresh-clone build must verify that preparation on the supported SDK.
 
 Device operations are explicit:

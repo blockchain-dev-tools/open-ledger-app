@@ -6,8 +6,8 @@
 
 | 脚本 | 用途 |
 |---|---|
-| `build_and_install.sh` | Android 单一可信来源流水线：git pull → Rust SDK → Flutter APK → 设备预检 → 安装 |
-| `build_and_install_ios.sh` | iOS 单一可信来源流水线：git pull → Rust SDK(iOS) → pub get → pod install → 设备预检 → 构建 → ios-deploy 覆盖安装 |
+| `build_and_install.sh` | Android 单一可信来源流水线：git pull → Rust SDK → 7 链 WASM 模块 → Flutter APK → 设备预检 → 安装 |
+| `build_and_install_ios.sh` | iOS 单一可信来源流水线：git pull → Rust SDK(iOS) → 7 链 WASM 模块 → pub get → pod install → 设备预检 → 构建 → ios-deploy 覆盖安装 |
 | `android-env.sh` | 自动发现 Android NDK 并注入 `CARGO_TARGET_*_LINKER`/`_AR`（Rust 交叉编译用），需 `source` |
 
 ## 前置条件
@@ -66,6 +66,8 @@
 | `--install-only` | 仅安装已存在的 APK（执行设备预检），不构建 |
 | `--check-only` | 仅执行设备预检并退出（0=通过，非 0=失败） |
 | `--launch` | 安装后 force-stop 并冷启动应用 |
+| `--chain-host-mode <native\|wasm>` | 链宿主后端：`native`（默认，静态编译的链模块）或 `wasm`（从 `assets/wasm/` 动态装载 7 链 `.wasm`） |
+| `--rust-wasm-only` | 纯 L2 Rust 构建：`--no-default-features --features wasm`，不内嵌任何原生链模块（隐含 `--chain-host-mode wasm`） |
 | `--help` | 显示帮助 |
 
 #### 设备预检（核心能力）
@@ -111,6 +113,8 @@
 | `--run` | 安装后附加调试会话（`flutter run`，支持热重载；未指定模式时按 debug 构建） |
 | `--build-only` | 仅拉取 + 构建，不安装、不执行设备预检 |
 | `--check-only` | 仅执行设备/工具链预检并退出（0=通过，非 0=失败） |
+| `--chain-host-mode <native\|wasm>` | 链宿主后端：`native`（默认）或 `wasm`（从 `assets/wasm/` 动态装载 7 链 `.wasm`） |
+| `--rust-wasm-only` | 纯 L2 Rust 构建：`--no-default-features --features wasm`（隐含 `--chain-host-mode wasm`） |
 | `--help` | 显示帮助 |
 
 #### 模式选择（重要）
@@ -127,6 +131,33 @@
 安装用 `ios-deploy --bundle` 做**原地覆盖安装**（不先卸载旧 App）。这是刻意的：iPhone 上「信任开发者」条目源自 App 内嵌的描述文件，`flutter install` 会先卸载再装（`installApp(uninstall: true)`），一卸载信任条目就消失，导致每次都重弹「未受信任的开发者」。`--run` 仍走 `flutter run`（需要调试会话，无法覆盖安装）。
 
 > 为什么不用 `xcrun devicectl`：devicectl 依赖 CoreDevice，**只支持 iOS 17+**；iOS 16 设备上会报 `CoreDeviceError 1000 (device not found)`，无法安装。
+
+## 模式 L2（WASM 链模块）
+
+链 App 可编成 7 个独立的 `wasm32-unknown-unknown` 模块（工作区决策 D-022 §5.2），由
+`chain-app-runtime` 的 `wasmi` 沙箱在运行时装载。两个平台脚本都会先执行仓库根的
+`scripts/build_wasm_modules.sh`，再把产物复制到 `apps/mobile-flutter/assets/wasm/`
+（`.wasm` 二进制被 `.gitignore` 忽略，不入库）。
+
+```bash
+# 双模原生库 + 运行时纯 L2（真机验收用这套）
+./scripts/build_and_install.sh --no-pull --chain-host-mode wasm
+
+# 纯 L2 Rust 构建：产物不含任何原生链模块
+./scripts/build_and_install.sh --no-pull --chain-host-mode wasm --rust-wasm-only
+
+# iOS 同理
+./scripts/build_and_install_ios.sh --chain-host-mode wasm
+```
+
+构建后核对：
+
+- `unzip -l <apk> | grep assets/wasm/` 应列出 7 个 `chain_wasm_*.wasm`；
+- `nm -D libopen_ledger_crypto.so | grep -E 'chain_host_(new_empty|load_wasm|list_apps)'`；
+- 本机装了 `wasm-opt`（binaryen）时，`build_wasm_modules.sh` 会自动追加 `-Oz` 压缩。
+
+运行时只要 `CHAIN_HOST_MODE=wasm` 下任一模块缺失或被沙箱拒绝，Dart 侧会打印
+`[CHAIN HOST]` 日志并回退到原生模块（`--rust-wasm-only` 的纯 L2 产物没有可回退的原生链模块）。
 
 ## Makefile 入口（仓库根目录）
 
