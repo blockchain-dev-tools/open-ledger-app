@@ -50,11 +50,30 @@ jobs:
       - name: Analyze Flutter source
         working-directory: apps/mobile-flutter
         run: flutter --no-version-check --suppress-analytics analyze
-      - name: Run Flutter and real Rust FFI conformance tests
+      - name: Run Flutter unit tests and real Rust FFI ABI smoke test
         working-directory: apps/mobile-flutter
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/crates/target/release
-        run: flutter --no-version-check --suppress-analytics test
+          REQUIRE_REAL_FFI: '1'
+        run: |
+          flutter --no-version-check --suppress-analytics test
+          flutter --no-version-check --suppress-analytics test test/infrastructure/ffi/real_ffi_abi_smoke_test.dart
       - name: Build web design gallery
         working-directory: apps/mobile-flutter
         run: flutter --no-version-check --suppress-analytics build web --release -t tool/gallery/main.dart
+
+  wasm-l2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Select Rust stable and wasm32 target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - name: Build 7 standalone Mode L2 WASM chain modules
+        run: bash scripts/build_wasm_modules.sh
+      - name: Test WASM sandbox limits (chain-app-runtime)
+        run: cargo test --locked --manifest-path crates/Cargo.toml -p chain-app-runtime --features wasm
+      - name: Run 7-chain Native (L1) vs WASM (L2) differential tests
+        run: cargo test --locked --manifest-path crates/Cargo.toml -p open-ledger-ffi --features "all,wasm"

@@ -207,7 +207,7 @@ do_rust() {
     features=(--no-default-features --features wasm)
   fi
 
-  cargo build --manifest-path "$REPO_ROOT/crates/Cargo.toml" \
+  cargo build --locked --manifest-path "$REPO_ROOT/crates/Cargo.toml" \
     -p open-ledger-ffi \
     --target aarch64-linux-android --release "${features[@]}" \
     || fail "Rust 编译失败，请检查 NDK 配置"
@@ -244,10 +244,12 @@ do_apk() {
     || fail "flutter pub get 失败"
   if [[ "$RELEASE" == true ]]; then
     flutter --no-version-check --suppress-analytics build apk --release \
+      --target-platform android-arm64 \
       --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE" \
       || fail "Flutter release 构建失败"
   else
     flutter --no-version-check --suppress-analytics build apk --debug \
+      --target-platform android-arm64 \
       --dart-define=CHAIN_HOST_MODE="$CHAIN_HOST_MODE" \
       || fail "Flutter debug 构建失败"
   fi

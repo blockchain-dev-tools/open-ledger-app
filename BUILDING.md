@@ -34,18 +34,28 @@ flutter --no-version-check --suppress-analytics test
 
 The committed lockfile uses `pub.dev`, matching CI. Package sources are part of the lockfile: changing `PUB_HOSTED_URL` to a mirror requires resolving a local lockfile for that source. Keep mirror-specific changes local; preserve the official-source lockfile in commits. Messages about newer incompatible package versions are informational and do not require an upgrade for a locked install.
 
-`spec/apdu/` must be present at the repository root. Plain `flutter test` skips real-Rust conformance cases when the native library cannot load. On Linux, exercise those cases explicitly after a host build:
+`spec/apdu/` must be present at the repository root. Plain `flutter test` skips the real-Rust FFI ABI smoke test when the native library cannot load. On Linux, build the host library and run it with `REQUIRE_REAL_FFI=1` so a missing library or symbol fails loudly:
 
 ```bash
 # Repository root
 cargo build --locked --manifest-path crates/Cargo.toml --release
 cd apps/mobile-flutter
 LD_LIBRARY_PATH="$PWD/../../crates/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  REQUIRE_REAL_FFI=1 \
   flutter --no-version-check --suppress-analytics test \
-  test/protocols/apdu/real_crypto_conformance_test.dart
+  test/infrastructure/ffi/real_ffi_abi_smoke_test.dart
 ```
 
-On macOS the existing FFI loader uses `DynamicLibrary.process()` and expects statically linked native app symbols. Building a host `.dylib` alone does not enable the Flutter test runner; a passing skipped suite is not evidence of real FFI coverage there.
+On macOS the existing FFI loader uses `DynamicLibrary.process()` and expects statically linked native app symbols. Building a host `.dylib` alone does not enable the Flutter test runner; a skipped ABI smoke suite there is not evidence of real FFI coverage.
+
+To run the Mode L2 WASM sandbox and 7-chain Native (L1) vs WASM (L2) differential tests locally:
+
+```bash
+rustup target add wasm32-unknown-unknown
+bash scripts/build_wasm_modules.sh
+cargo test --locked --manifest-path crates/Cargo.toml -p chain-app-runtime --features wasm
+cargo test --locked --manifest-path crates/Cargo.toml -p open-ledger-ffi --features "all,wasm"
+```
 
 ## Android APK
 

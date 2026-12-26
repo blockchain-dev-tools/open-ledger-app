@@ -1,5 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Telegram group（中文社区）
+  - name: Report a security vulnerability (private)
+    url: https://github.com/blockchain-dev-tools/open-ledger-app/security/advisories/new
+    about: Privately report security vulnerabilities without posting exploit details or secrets publicly
+  - name: Telegram group (Chinese community / 中文社区)
     url: https://t.me/+3nh0Mgq1D7E5ZmJl
     about: Quick questions, test coordination, announcements

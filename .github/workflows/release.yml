@@ -83,7 +83,7 @@ jobs:
 
       - name: Build the release APK
         working-directory: apps/mobile-flutter
-        run: flutter --no-version-check --suppress-analytics build apk --release
+        run: flutter --no-version-check --suppress-analytics build apk --release --target-platform android-arm64
 
       - name: Verify identity and native packaging
         working-directory: apps/mobile-flutter

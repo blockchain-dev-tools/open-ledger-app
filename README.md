@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>A fully open-source, Ledger protocol-compatible cold wallet that runs on iOS.</strong><br>
+  <strong>A fully open-source, Ledger &amp; Keystone protocol-compatible cold wallet (Android-first, experimental iOS).</strong><br>
   Building an open community around cold wallets, verifiable signing and self-custody.
 </p>
 
@@ -24,11 +24,11 @@
 
 ---
 
-Open Ledger App is an open-source experiment in turning an Android phone into a dedicated wallet signer. A host wallet prepares a request; the phone displays a confirmation and performs signing locally. The app implements a **Ledger Nano X-style BLE/APDU interface**, with Flutter for the interface and Rust for cryptography.
+Open Ledger App is an open-source experiment in turning a dedicated Android phone into a hardware-style wallet signer (with experimental iOS scaffolding). A host wallet prepares a request over **Ledger Nano X-style BLE/APDU** or **Keystone-compatible BC-UR QR**; the phone displays a locally parsed confirmation and performs signing in Rust.
 
 Our goal is to build a cold-wallet community where people can study the code, reproduce results, improve recovery and signing flows, and help make self-custody easier to understand.
 
-> **Early-stage · Android first · Not independently audited.** Use disposable test wallets. The current transport is Bluetooth; there is no user-facing QR air-gap flow. A phone remains dependent on its operating system and does not provide a dedicated hardware wallet's security boundary. Read the [current security limitations](SECURITY.md) before trying the app.
+> **Early-stage · Android first · Not independently audited.** Use disposable test wallets. A general-purpose phone remains dependent on its operating system and does not provide a dedicated hardware wallet's security boundary. Read the [current security limitations](SECURITY.md) before trying the app.
 
 ## Why this project exists
 
@@ -58,28 +58,30 @@ Protocol compatibility and device security are separate questions. Implementing 
 
 | Area | In this source |
 |---|---|
-| Wallet setup | Create or import a BIP-39 wallet; optional passphrase; Enigma deterministic mnemonic derivation |
-| Signing | BLE/APDU request handling, on-device approval/rejection, timeout handling and signing history |
-| Recovery | PIN-gated local backup display and backup verification flows; recovery needs further validation |
+| Wallet setup | Create or import a BIP-39 wallet; optional passphrase; Enigma deterministic mnemonic derivation; multi-vault & stand-in tiers |
+| Signing | BLE/APDU and Keystone BC-UR QR (Ethereum) request handling via Rust `ChainHost` (with optional Mode L2 WASM modules), on-device approval/rejection, timeout handling and encrypted per-vault signing history |
+| Recovery | PIN-gated local QR backup export (seed and per-chain private keys) and non-revealing backup verification flows; recovery needs further validation |
 | Android | Current development target; build from source using the linked instructions |
 | iOS | Experimental integration scaffolding — iOS project + Rust static-lib pod; CI builds an unsigned IPA. Not a validated end-to-end product |
-| QR air-gap / USB | QR codecs exist without a product journey; USB is not implemented |
+| QR air-gap / USB | Keystone BC-UR QR account export & signing implemented for Ethereum; multi-chain QR and broad host-wallet tests are pending; USB is not implemented |
 
 ### Chain implementation is not a compatibility promise
 
 | Chain | Protocol & crypto code | Current app entry points | Host-wallet verification |
 |---|---|---|---|
-| Ethereum | Present | Visible | Unverified for this source snapshot |
-| Solana | Present | Visible | Unverified for this source snapshot |
-| Tron | Present | Visible | Unverified for this source snapshot |
-| Bitcoin | Present | Temporarily hidden pending validation | Unverified for this source snapshot |
-| Sui | Present | Temporarily hidden pending validation | Unverified for this source snapshot |
+| Bitcoin | Present | Default visible | Unverified for this source snapshot |
+| Ethereum | Present | Default visible | Unverified for this source snapshot |
+| Solana | Present | Default visible | Unverified for this source snapshot |
+| Tron | Present | Default visible | Unverified for this source snapshot |
+| TON | Present | Available via Manage Chains | Unverified for this source snapshot |
+| Sui | Present | Available via Manage Chains | Unverified for this source snapshot |
+| NEAR | Present | Available via Manage Chains | Unverified for this source snapshot |
 
 The [verification matrix](docs/testing/ble-wallets.md) tracks what evidence a compatibility report needs. Service discovery or a successful address query alone does not establish signing compatibility.
 
 ### Security work still needed
 
-The current source uses SharedPreferences storage with encrypted wallet secrets; extracted storage still allows offline guessing against the six-digit PIN. Background-lock handlers are not connected to the app lifecycle, a legacy seed route remains clipboard-capable, and Android release builds still use debug signing. These are open engineering problems. The full list and private reporting instructions are in [SECURITY.md](SECURITY.md).
+Wallet secrets are stored in OS-keystore-backed `SecureStorage` (Android Keystore / iOS Keychain) with per-field ChaCha20-Poly1305 encryption, five-minute background and foreground sliding-window idle locks are wired in `main.dart`, and the legacy clipboard seed route has been removed. Major open engineering problems remain: the codebase has not received an independent security audit, CI release builds use an ephemeral Android keystore and unsigned iOS IPA rather than official distribution signing, iOS end-to-end behavior is experimental, and broad host-wallet compatibility is unverified. The full list and private reporting instructions are in [SECURITY.md](SECURITY.md).
 
 ## Join the community
 
@@ -101,7 +103,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Small, re
 
 These are contribution priorities, not release promises:
 
-- **Strengthen the device boundary:** improve storage protection, connect lifecycle locking, remove the legacy clipboard exposure and establish release signing.
+- **Strengthen the device boundary:** establish dedicated production release signing and reproducible verification, harden iOS storage/screen protections, and prepare for an independent security audit.
 - **Measure interoperability:** publish reproducible per-operation results for named host-wallet versions, including rejection, timeout, disconnect and locked-state behavior.
 - **Make recovery easier to verify:** test backup and restore with disposable wallets; improve explanations of passphrases and destructive reset.
 - **Make participation easier:** improve first-build instructions, translations and the design gallery; validate a fresh clone on the documented toolchain.

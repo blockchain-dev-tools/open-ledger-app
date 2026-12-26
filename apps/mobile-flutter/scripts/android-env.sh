@@ -7,8 +7,8 @@
 
 set -euo pipefail
 
-# 可选覆盖：API level（默认 26，与历史构建保持一致）
-API_LEVEL="${ANDROID_NDK_API_LEVEL:-26}"
+# 可选覆盖：API level（默认 24，与 android/app/build.gradle.kts 的 minSdk = 24 对齐）
+API_LEVEL="${ANDROID_NDK_API_LEVEL:-24}"
 
 # ─── 1. 发现 NDK 根目录 ──────────────────────────────────────────────────────
 NDK=""
@@ -36,7 +36,14 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)  HOST=linux-x86_64 ;;
   Linux-aarch64) HOST=linux-aarch64 ;;
   Darwin-x86_64) HOST=darwin-x86_64 ;;
-  Darwin-arm64)  HOST=darwin-arm64 ;;
+  Darwin-arm64)
+    # Android NDK ships universal macOS binaries under darwin-x86_64.
+    if [ -d "$NDK/toolchains/llvm/prebuilt/darwin-arm64/bin" ]; then
+      HOST=darwin-arm64
+    else
+      HOST=darwin-x86_64
+    fi
+    ;;
   *) echo "❌ 不支持的构建主机: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
