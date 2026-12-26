@@ -1,85 +1,91 @@
-# Open Ledger App product contract
+# OpenLedger App Product Contract
 
-This is the public behavior and security contract for the device App. The source of truth for screen inventory is [router.dart](../../apps/mobile-flutter/lib/core/router.dart). Contract requirements express intended guarantees; the [known gaps](#known-gaps-in-this-snapshot) below identify behavior that is not currently delivered. Any change to a requirement must explain the security tradeoff and update relevant tests.
+This document summarizes the public behavior, trust boundary, and security invariants for **OpenLedger App** (the device-side signer). The source of truth for screen routes is [router.dart](../../apps/mobile-flutter/lib/core/router.dart) and chain metadata is [chain.dart](../../apps/mobile-flutter/lib/core/models/chain.dart). Any weakening of a security invariant requires an explicit architectural rationale and updated tests.
 
-## Product and trust boundary
+## 1. Product and Trust Boundary
 
-Open Ledger App is an Android device-side signer with a Ledger Nano X-style BLE/APDU compatibility layer. Flutter owns presentation; Rust owns cryptographic derivation, payload parsing and signing. Supported implementations include ETH, Solana, BTC, Tron and Sui. Host-wallet interoperability is measured separately in the [verification matrix](../testing/ble-wallets.md).
+OpenLedger App turns a dedicated phone (Android-first, experimental iOS scaffolding) into a dual-protocol offline signer:
 
-The host wallet and BLE request origin are untrusted. They may submit malformed or adversarial payloads. Parse failures must return error status words; the confirmation screen must display locally parsed data rather than trust descriptions supplied by the host. Signing decisions belong to the device user. Queries can return public address/key/version data without signing approval.
+- **BLE / APDU (Ledger Nano X-compatible GATT profile)** across **7 chains** (Bitcoin, Ethereum, Solana, Tron, TON, Sui, NEAR).
+- **QR / BC-UR (Keystone-compatible)** integrated into the same Rust `ChainHost` via `Wire::Ur` (currently Ethereum transactions, personal messages, and account export).
+- **Rust core & WASM L2 sandbox:** Flutter owns presentation only. Rust (`crates/chain-app-*`, `chain-app-runtime`, `open-ledger-crypto`, `open-ledger-ur`) owns key custody (`HostKeyService` with `Zeroizing`), payload parsing, `ReviewDocument` generation, and signing, with optional `wasmi` Mode L2 `.wasm` chain modules sharing a host-provided `HostCrypto` interface.
 
-This is not an in-App balance, price or transaction-broadcast service. USB is not implemented. iOS is experimental. QR air-gap codecs exist but have no product screen journey. Protocol emulation does not establish equivalence to dedicated hardware security.
+**Untrusted peers:** Every host wallet, BLE peer, desktop coordinator (including `open-ledger-custody`), and QR payload is untrusted. Malformed or adversarial payloads must be rejected with error status words. The confirmation screen displays locally parsed fields from Rust rather than host-supplied descriptions. Only explicit user approval releases a signature; public address/key/version queries do not trigger signing approval.
 
-## User journeys
+**Non-goals:** The app does not fetch balances or prices, does not broadcast transactions, and does not implement USB transport or AirGap V2 IAC. Protocol compatibility does not establish equivalence to dedicated hardware security elements, and interoperability is tracked separately in the [verification matrix](../testing/ble-wallets.md).
 
-| Journey | Required behavior |
+## 2. Core User Journeys
+
+| Journey | Required Behavior |
 |---|---|
-| Create | Welcome → collect 200 touch points → SHA-256/BIP-39 → show 12 words → quiz positions 3, 7, 11 → set and confirm a six-digit PIN → Vault |
-| Enigma | Secret Phrase + key + input language → deterministic 24-word English mnemonic → set PIN → Vault |
-| Import | Validate imported BIP-39 text with autocomplete → set PIN → Vault |
-| Cold start | Existing wallet → PIN gate; success decrypts secrets and derives accounts before Vault |
-| Sign | BLE request while unlocked → locally parsed confirmation → approve/reject/60-second timeout → one terminal response → History |
-| Backup | Fresh session PIN before secret display; current export flow uses locally displayed seed/private-key QR codes with 60-second hiding |
-| Verify backup | Enter mnemonic/passphrase/Enigma recovery input and compare derived addresses; match/mismatch/unavailable result, without secret reveal |
-| Change PIN | Verify current session PIN; re-encrypt every affected vault's mnemonic and saved passphrase and replace its verifier without changing the device salt |
-| Reset | Explicit reset clears all wallet layers and signing history, then routes to Welcome; recovery requires separately held backup material |
-| Launcher disguise | Android standard/calculator activity aliases change launcher presentation without changing wallet data |
+| Create (Entropy) | Welcome → 200 touch points → SHA-256 / 12-word BIP-39 → optional passphrase → quiz words 3, 7, 11 → set 6-digit PIN → Vault (`go('/')`) |
+| Create (Enigma) | Secret Phrase + key + wordlist language → deterministic 24-word English mnemonic (frozen parameters: `MAX_INDICES=1024`, `MAX_ENIGMA_CAP=1024`) → set PIN → Vault |
+| Import | 12/24-word BIP-39 text input with prefix autocomplete or QR scan → set PIN → Vault |
+| Cold start | Existing wallet → 6-digit PIN gate (background Isolate PBKDF2 + full-depth constant-work AEAD verifier check) → Vault |
+| Sign (BLE / QR) | Request arrives → Rust `ChainHost` parses into localized `ReviewDocument` → user approves (`9000` / `eth-signature`), rejects (`6985`), or times out after 60s (`6400`) → History |
+| Backup & Verify | PIN-gated local QR export for seed and per-chain importable private keys (60s auto-hide, never includes passphrase); non-revealing backup verification compares recomputed derived addresses without repeating PIN gate |
+| Change PIN | Verify current session PIN; re-encrypt all vaults in that layer (including saved passphrase) and atomically replace layer verifier without changing device salt |
+| Auto-lock | 5-minute background lock (pauses BLE advertising) and 5-minute foreground sliding-window idle lock (paused during pending confirmation, capped by 60s timeout) → Unlock with cleared nav stack |
+| Reset | Explicit reset clears all wallet layers and signing history, then navigates via `go('/welcome')` |
+| Launcher disguise | Android standard/calculator activity-alias switch affecting presentation only, behaving identically across all sessions |
 
-BIP-39 passphrase is not encoded into backup QR codes. The UI must communicate its presence. Chain private-key exports use importable encodings: ETH prefixed hex, BTC compressed mainnet WIF, SOL base58 64-byte keypair, Tron 32-byte hex, and Sui bech32 `suiprivkey`.
+## 3. Security Invariants
 
-## Security invariants
+- **I1 Signing approval:** Every BLE APDU or QR BC-UR request that produces a signature must pass Rust `ChainHost` parsing and on-device confirmation (`SignConfirmation`). Unparseable or blind-signed payloads must either be rejected (e.g., Sui `0x6808`, structurally invalid Tron `6A80`) or flagged with `Critical` risk (e.g., `DelegateCall`, Safe non-zero gas refund, blind hash).
+- **I2 Terminal decision:** Every pending request resolves exactly once (`9000` approve, `6985` reject, `6400` timeout). Repeated taps are guarded; BLE responses are awaited before clearing pending state, and cancel/timeout always releases Rust `pending_review`.
+- **I3 Locked state:** Locked `ChainHost` holds no seed; signing commands fail with security-status errors and never unlock implicitly. QR requests may preview but require PIN unlock before signing.
+- **I4 Encryption at rest:** Mnemonics and saved passphrases use PIN-derived ChaCha20-Poly1305 (`PBKDF2-HMAC-SHA256`, 100,000 iterations, random 16-byte device salt) stored in OS-keystore-backed `SecureStorage` (Android Keystore / iOS Keychain). Verifiers store ciphertext `AEAD(HKDF(K, "verify"), fixed plaintext)`—never plaintext PINs or decryption keys. Never log secrets.
+- **I5 Session cleanup & secret boundary:** Session `seed` and `history_key` reside in Rust `Zeroizing` memory (`HostKeyService`), not plaintext Dart state; legacy raw-key/raw-sign C ABIs are removed. `lock()` wipes in-memory keys, accounts, and history.
+- **I6 Reauthentication:** Every seed or private-key QR export requires fresh verification of the active session layer's PIN.
+- **I7 Attempt budget:** Five consecutive failed PIN attempts trigger persisted device lockout across all layers; recovery requires destructive reset (no timed cooldown).
+- **I8 Foreground & background auto-lock:** Both 5-minute background lock and 5-minute foreground sliding-window idle lock are active via `main.dart` lifecycle and pointer observers. No manual lock button is provided.
+- **I9 Request isolation:** Reject, timeout, cancel, disconnect, error, and lock clear multi-frame buffers, EIP-712 caches, and QR session/`request-id` dedup tables without wiping the unlocked seed.
+- **I10 History:** Persist up to 200 signing records encrypted per-vault with a seed-derived key. Persistence errors never block signing; destroying a vault or layer removes its history entries cleanly.
+- **I11 Accounts:** Never duplicate the same chain/address within a vault.
+- **I12 Navigation:** Auth success and reset use router `go()` to clear prior history; never render the main shell before `hasWallet()` resolves.
+- **I13 Secret output:** BLE and QR responses never emit mnemonic, seed, or private keys. Local secret export never writes to files or clipboard (legacy `/backup-seed` clipboard route is removed); the sole permitted local export is PIN-gated on-screen QR with 60s auto-hide.
+- **I14 Layer isolation:** Stand-in sessions (`depth 1..2`, `maxDepth = 2`) hide shallower layers and expose identical UI controls. PIN change/backup affect only the active layer and deeper children. Explicit Reset Wallet is deliberately device-wide across all layers to avoid exposing stand-in existence; `wipe` destroys `depth - 1` only after verifying target-layer readability.
+- **I15 QR input constraints:** Enforce `address`/`xfp` derivation binding, echo and deduplicate `request-id`, enforce UR/CBOR size limits and strict dCBOR with 60s session timeout, flag opaque data as `Critical`, enforce PIN unlock before signing, and emit only signatures/addresses/public keys.
 
-- **I1 Signing approval:** every APDU that produces a signature must pass device-side confirmation. Only explicit approval may release signature bytes. Address/public-key/version queries are separate.
-- **I2 Terminal decision:** a pending request resolves exactly once: approve `9000`, reject `6985`, timeout `6400`. Guard repeated taps; await BLE response delivery before clearing the pending request.
-- **I3 Locked state:** locked APDU context has no seed. Signing must fail with the appropriate security-status response and must never unlock implicitly.
-- **I4 Encryption at rest:** mnemonic and saved passphrase use PIN-derived ChaCha20-Poly1305 encryption. Store the verifier ciphertext `AEAD(HKDF(PBKDF2(PIN, device salt), verify label), fixed verifier text)`, not a plaintext PIN, decryption key or PBKDF2 key used as a readable verifier. Wallet data must live in OS-backed secure storage (Android Keystore, iOS Keychain) so extracted app data is not decryptable off-device. Never log secrets.
-- **I5 Session cleanup:** lock clears cached mnemonic, passphrase, seed, accounts and credential key material.
-- **I6 Reauthentication:** every secret display requires fresh verification of the current session layer's PIN. Prior unlocked state is insufficient.
-- **I7 Attempt budget:** five consecutive failed credential attempts cause persisted lockout. All layers share the failure budget. Successful verification resets it; lockout has no timed recovery and requires destructive reset.
-- **I8 Background lock:** intended behavior is lock after five minutes in the background and stop BLE advertising; returning after the threshold must lock immediately. Current lifecycle wiring is missing; see known gaps.
-- **I9 Request isolation:** rejection, timeout, disconnect, error and lock clear EIP-712 domain and ETH chunk state. Clearing request caches must not itself remove the unlocked session seed.
-- **I10 History:** persist at most 200 signing outcomes using a seed-derived key. Persistence failure must not block signing. Lock/reset clear in-memory history; deleting a vault/layer removes its stored history entries.
-- **I11 Accounts:** do not add the same chain/address twice within a vault.
-- **I12 Navigation:** authentication and reset use router `go()` to clear prior authentication history. Do not render the main app before `hasWallet()` resolves.
-- **I13 Secret output:** BLE responses never contain mnemonic, seed or private keys. New local export flows must not write secrets to files, storage or clipboard. The permitted output is deliberately PIN-gated local QR display with automatic hiding; the legacy clipboard route currently violates this contract.
-- **I14 Layer isolation:** a stand-in session exposes only its own layer's vaults and behaves like a normal wallet. PIN change/backup operations use the session's scope and never modify shallower layers. Configuring/removing stand-ins may affect child layers. The explicit UI Reset Wallet operation is deliberately device-wide even in a stand-in session. A wipe credential destroys the immediately shallower layer (`depth - 1`) after validating the requested session's vault data. These deletion scopes must not be changed as an incidental refactor.
+## 4. Storage Model
 
-## Vaults, credentials and storage
-
-Vaults belong to `depth` layers; depth 0 allows up to two normal vaults. Stand-in depth is capped at 2. Vaults in one layer share its PIN-derived key. Credential matching does one PBKDF2 derivation and attempts every verifier slot through `maxDepth` without short-circuiting, using dummy ciphertext for empty slots. This keeps work independent of the number of configured credentials; it is not a proof of perfect timing uniformity on all devices.
-
-Wallet data is stored through the OS keystore (Android Keystore-wrapped encryption, iOS Keychain), so a copy of the app data directory is not decryptable off-device. The PIN is stretched with PBKDF2-HMAC-SHA256 (100,000 iterations) and a random 16-byte device salt that is shared by every layer and survives PIN changes. Each encryption uses a fresh nonce, followed by domain separation for verifier encryption. A six-digit PIN has too little entropy for any KDF to rescue: online attempt counters govern online use, and keystore binding is what closes the offline-extraction vector.
+Wallet data lives in `SecureStorage` (see [storage-state.md](../reference/storage-state.md)):
 
 | Storage key | Content |
 |---|---|
-| `wallet.salt` | Public random device salt |
-| `wallet.verifier.<depth>` | Encrypted PIN verifier |
-| `wallet.vaultIndex` | Ordered vault identifiers |
-| `wallet.vault.<id>` | Layer, label, encrypted mnemonic/passphrase, public accounts and creation metadata |
-| `wallet.standIn.mode.<depth>` | Stand-in hide/wipe mode |
-| `wallet.pinAttempts` | Shared persisted attempt counter |
-| `wallet.signHistory` | Per-vault seed-encrypted history entries |
+| `wallet.salt` | 16-byte random device salt (shared across layers, immutable after setup) |
+| `wallet.verifier.<depth>` | Encrypted PIN verifier ciphertext for layer `<depth>` |
+| `wallet.vaultIndex` | Ordered vault ID list |
+| `wallet.vault.<id>` | Layer, label, encrypted mnemonic/passphrase, true public-key accounts, `hiddenChains`, source/Enigma metadata |
+| `wallet.standIn.mode.<depth>` | `hide` \| `wipe` |
+| `wallet.pinAttempts` | Shared persisted failed-attempt counter |
+| `wallet.signHistory` | Per-vault seed-encrypted history map (≤200 entries) |
 
-Public keys in account records are true public keys: ETH/Tron uncompressed 65 bytes, BTC compressed 33 bytes, Solana/Sui Ed25519 32 bytes. Current storage does not migrate old single-wallet keys. Old installs with only those keys are treated as having no wallet; users must recover from backup. Settings persistence is separate and is not fully reset by wallet deletion. See the [storage reference](../reference/storage-state.md) for operations and deletion scopes.
+Settings (`SharedPreferences`) store theme, locale, `storePassphrase`, persisted BLE device name (default `OpenLedgerApp`), and launcher disguise preference.
 
-## Chains and APDU identity
+## 5. Chains and APDU Identity
 
-BTC and Sui are temporarily hidden from account sections, the BLE chain picker
-and private-key export lists pending validation. These UI entry points share
-`Chain.visible`; restore the chains there after testing. Stored accounts,
-derivation, signing history and APDU implementations remain intact.
+Default visible chains are **Bitcoin, Ethereum, Solana, and Tron**; **TON, Sui, and NEAR** are available via **Manage Chains** (`Chain.defaultVisible` / `Chain.addable` in [chain.dart](../../apps/mobile-flutter/lib/core/models/chain.dart)). Only one Ledger app is active at a time; when stopped, `GET_APP_AND_VERSION` reports format `0x00` / `BOLOS` and app-specific `CLA 0xE0` commands return `6D00`.
 
-Default paths are ETH `m/44'/60'/0'/0/0`, SOL `m/44'/501'/0'/0'`, BTC `m/84'/0'/0'/0/0`, Tron `m/44'/195'/0'/0/0`, and Sui `m/44'/784'/0'/0'/0'`. ETH/BTC/Tron use secp256k1; ETH signatures enforce low-s. Solana/Sui use Ed25519.
+| Chain | Default Path (Account 0) | Curve | BLE CLA & Protocol Notes |
+|---|---|---|---|
+| Bitcoin | `m/84'/0'/0'/0/0` | secp256k1 (low-s) | `0xE1` / `0xF8` — official `app-bitcoin-new` PSBTv2 (`E1 00/04/05`, `F8 01`) |
+| Ethereum | `m/44'/60'/0'/0/0` | secp256k1 (low-s) | `0xE0` (`02/04/08/0C`) + EIP-712 V1 streaming (`1A/1C/1E`) with `SafeTx` clear signing; also QR BC-UR |
+| Solana | `m/44'/501'/0'/0'` | Ed25519 | `0xE0` (`04/05/06/07`) |
+| Tron | `m/44'/195'/0'/0/0` | secp256k1 | `0xE0` (`02/04/05/06/08/0A/0C`, generic review & TIP-712; legacy `0x14` removed) |
+| TON | `m/44'/607'/0'/0'/0'/0'` | Ed25519 | `0xE0` (`03/04/05/06`, v4r2 cell hashing) |
+| Sui | `m/44'/784'/0'/0'/0'` | Ed25519 | `0x00` — official Block Protocol (`00/01/02/03/FE/FF`), little-endian path, BCS clear signing (`0x6808` on unsupported shapes) |
+| NEAR | `m/44'/397'/0'/0'/1'` | Ed25519 | `0x80` (`02/04/06`, Borsh transaction) |
 
-The active Ledger app is separate from BLE connection state. Starting a chain opens that app and begins advertising; stopping returns to the dashboard. Dashboard `GET_APP_AND_VERSION` reports format `00`/BOLOS; an open app reports format `01`. CLA `E0` selects the open Ethereum/Solana/Tron INS table. With no app open, app-specific `E0` commands return `6D00`. Bitcoin uses `E1`/`F8`, Sui uses `07`, and Tron retains a legacy `14` alias. Codec constants and framing are documented in [ble.md](../reference/ble.md).
+See [ble.md](../reference/ble.md) for framing and APDU constants.
 
-## Known gaps in this snapshot
+## 6. Known Gaps in This Snapshot
 
-1. Foreground idle locking and a manual lock entry point are absent; the intended five-minute background lock cannot be relied upon.
-2. Wallet keys are keystore-bound, but an attacker who can execute code on the unlocked device can ask the keystore for them; the iOS path is unverified. Metadata is not separately encrypted.
-3. Android release builds still use debug signing. An official APK requires a deliberate release-signing setup and independent validation.
-4. iOS, host-wallet compatibility, air-gap product flow and recovery behavior require separate validation. The corpus includes regression snapshots and declared gaps; passing them is not a blanket protocol certification.
+1. **No independent security audit:** Codebase, Rust/WASM modules, and protocols are early-stage and unaudited.
+2. **Release signing:** CI builds use an ephemeral Android keystore and an unsigned iOS IPA rather than official production release signing.
+3. **Platform & host verification pending:** iOS end-to-end behavior is experimental; broad third-party BLE host-wallet compatibility, Keystone BC-UR host matrix tests, Sui `@ledgerhq/hw-app-sui` real-device verification, and physical BLE interop with `open-ledger-custody` require further end-to-end validation.
+4. **Unlocked-device threat model:** OS keystore binding blocks offline extraction, but an attacker with code execution on the unlocked device can still query the keystore.
 
-## Implementation references
+## 7. Implementation References
 
-[Wallet lifecycle](../../apps/mobile-flutter/lib/biz/wallet_biz.dart), [PIN logic](../../apps/mobile-flutter/lib/biz/pin_biz.dart), [signing gate](../../apps/mobile-flutter/lib/biz/sign_confirmation.dart), [BLE session](../../apps/mobile-flutter/lib/biz/ble_session.dart), [App assembly](../../apps/mobile-flutter/lib/app/app_state.dart), [Rust encryption](../../crates/open-ledger-crypto/src/pbkdf2_chacha20.rs), [storage repository](../../apps/mobile-flutter/lib/data/repositories/vault_repository_impl.dart).
+[Router](../../apps/mobile-flutter/lib/core/router.dart) · [Chains](../../apps/mobile-flutter/lib/core/models/chain.dart) · [Wallet lifecycle](../../apps/mobile-flutter/lib/biz/wallet_biz.dart) · [PIN logic](../../apps/mobile-flutter/lib/biz/pin_biz.dart) · [Signing gate](../../apps/mobile-flutter/lib/biz/sign_confirmation.dart) · [BLE session](../../apps/mobile-flutter/lib/biz/ble_session.dart) · [App assembly](../../apps/mobile-flutter/lib/app/app_state.dart) · [Rust encryption](../../crates/open-ledger-crypto/src/pbkdf2_chacha20.rs) · [Vault storage](../../apps/mobile-flutter/lib/data/repositories/vault_repository_impl.dart)
