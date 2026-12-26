@@ -6,7 +6,7 @@
   T1  `00 00 GET_VERSION`（Block Protocol）→ `[1,5,11] || "sui"`
   T2  `00 02 GET_PUBKEY` → `[len][pubkey][len][address]`，地址与独立 blake2b 一致
   T3  `00 03 SIGN_TX` 原生 SUI 转账 → 确认页 → Approve → 64B 签名
-      （用 `@noble` 独立验签，签名对象是整段交易字节）
+      （用 `@noble` 独立验签，签名对象是 BLAKE2b-256(intent || tx) 32B 摘要）
   T4  不可识别的交易（MoveCall）→ 直接回 `0x6808`，不弹确认页
   T5  用户拒绝 → `0x6985`
 
@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import sys
 
@@ -113,8 +114,9 @@ async def run() -> int:
             if len(data) != 1 + 64 or data[0] != 0x01:
                 print(f"[FAIL] 签名回包 {data.hex()}")
                 return 1
-            edsig.verify(expected_pub, tx, data[1:])
-            print("  ✓ 00 03 SIGN_TX 独立验签通过（签的是整段交易字节）")
+            digest = hashlib.blake2b(tx, digest_size=32).digest()
+            edsig.verify(expected_pub, digest, data[1:])
+            print("  ✓ 00 03 SIGN_TX 独立验签通过（签的是 BLAKE2b-256 摘要）")
 
             # ── T4 不可识别的交易必须被拒绝 ────────────────────────
             bad_tx = sui_host.unsupported_move_call_tx(expected_address)

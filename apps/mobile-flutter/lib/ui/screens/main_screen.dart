@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
@@ -113,10 +112,21 @@ class _MainScreenState extends State<MainScreen> {
   /// two channels are mutually exclusive: BLE greys out during a QR session.
   bool _qrSessionActive = false;
 
-  /// The QR entry only exists in debug builds with a native codec and the
-  /// public test seed — release builds never register it.
-  bool get _keystoneAvailable =>
-      kDebugMode && widget.urCodec?.isAvailable == true && widget.qrSeedHex != null;
+  /// The QR channel is available whenever the native BC-UR codec is linked
+  /// and an unlocked session can sign through the Rust [ChainHostBridge] (where
+  /// seeds stay in Rust `Zeroizing` memory) or via an explicit [qrSeedHex]
+  /// fallback (tests / previews).
+  bool get _keystoneAvailable {
+    if (widget.urCodec?.isAvailable != true) return false;
+    final appState = widget.appState;
+    if (appState != null) {
+      final unlocked = appState.walletService?.isUnlocked ?? false;
+      final hasSigner = appState.chainHost.isAvailable ||
+          (widget.qrSeedHex != null && widget.qrSeedHex!.isNotEmpty);
+      return unlocked && hasSigner;
+    }
+    return widget.qrSeedHex != null && widget.qrSeedHex!.isNotEmpty;
+  }
 
   @override
   void initState() {

@@ -54,6 +54,11 @@ class _MockPinAuth implements IPinAuthService {
   int _attempts = 0;
   bool lockedOut = false;
 
+  /// When true, simulates real [PinBiz] lockout/attempt semantics in
+  /// [matchCredential] and [isLocked]. Defaults to false so legacy tests
+  /// exercising orchestration flows remain unaffected.
+  bool autoTrackAttempts = false;
+
   // Configurable
   int? matchResult; // null = no credential matches
 
@@ -110,9 +115,20 @@ class _MockPinAuth implements IPinAuthService {
   @override
   Future<int?> matchCredential(String pin) async {
     calls.add(_PinAuthCall('matchCredential', [pin]));
+    if (autoTrackAttempts && (lockedOut || _attempts >= maxPinAttempts)) {
+      lastMasterKeyValue = null;
+      throw StateError('Wallet is locked after $maxPinAttempts failed attempts.');
+    }
     final matched =
         credentialPins.isNotEmpty ? credentialPins[pin] : matchResult;
     lastMasterKeyValue = matched == null ? null : 'key-$pin';
+    if (autoTrackAttempts) {
+      if (matched == null) {
+        _attempts++;
+      } else {
+        _attempts = 0;
+      }
+    }
     return matched;
   }
 
@@ -138,7 +154,8 @@ class _MockPinAuth implements IPinAuthService {
   int get maxPinAttempts => 5;
 
   @override
-  Future<bool> isLocked() async => lockedOut;
+  Future<bool> isLocked() async =>
+      lockedOut || (autoTrackAttempts && _attempts >= maxPinAttempts);
 
   @override
   Future<void> incrementPinAttempts() async {
@@ -1515,6 +1532,305 @@ void main() {
       hostedBiz.lock();
       expect(hostedBiz.isUnlocked, isFalse);
       expect(host.lockCalls, greaterThanOrEqualTo(1));
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+  });
+
+  group('security hardening (P0 #1, P0 #2, P0 #3)', () {
+    const mainPin = '123456';
+    const standInPin = '654321';
+    const nestedPin = '777777';
+    const standInMnemonic = 'legal winner thank year wave sausage worth useful '
+        'legal winner thank year wave sausage worth useful legal winner thank '
+        'year wave sausage worth title';
+    const thirdMnemonic = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong';
+    const fourthMnemonic =
+        'letter advice cage absurd amount doctor acoustic avoid letter advice cage above';
+
+    late _RecordingVaultHost host;
+    late WalletBiz secBiz;
+
+    setUp(() {
+      host = _RecordingVaultHost();
+      pinAuth.autoTrackAttempts = true;
+      pinAuth.credentialPins[mainPin] = 0;
+      pinAuth.decryptResult = testMnemonic;
+      mnemonicService.seedHexResult = 'seed-hex';
+      secBiz = WalletBiz(
+        pinAuth: pinAuth,
+        accountService: accountService,
+        mnemonicService: mnemonicService,
+        repo: repo,
+        chainHost: host,
+      );
+    });
+
+    Future<void> setupPrimaryWithStandIn() async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      pinAuth.randomHexResult = 'standin-salt';
+      pinAuth.encryptResult = 'enc-standin';
+      await secBiz.configureStandIn(
+        standInMnemonic,
+        pin: standInPin,
+        mainPin: mainPin,
+      );
+      pinAuth.credentialPins[standInPin] = 1;
+    }
+
+    test(
+        'P0 #1: 5th wrong PIN in verifySessionPin locks WalletBiz, Rust host, and fires onActiveVaultChanged',
+        () async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      var vaultChangedCalls = 0;
+      secBiz.onActiveVaultChanged = () => vaultChangedCalls++;
+
+      for (var i = 0; i < 4; i++) {
+        expect(await secBiz.verifySessionPin('000000'), isFalse);
+        expect(secBiz.isUnlocked, isTrue);
+      }
+
+      // 5th failure hits lockout and immediately locks session + Rust host.
+      expect(await secBiz.verifySessionPin('000000'), isFalse);
+      expect(await pinAuth.isLocked(), isTrue);
+      expect(secBiz.isUnlocked, isFalse);
+      expect(host.lockCalls, greaterThanOrEqualTo(1));
+      expect(pinAuth.lastMasterKey, isNull);
+      expect(vaultChangedCalls, 1);
+    });
+
+    test(
+        'P0 #1: 5th wrong PIN in revealMnemonic locks WalletBiz and clears secrets',
+        () async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      for (var i = 0; i < 4; i++) {
+        expect(await secBiz.revealMnemonic('000000'), isNull);
+      }
+
+      expect(await secBiz.revealMnemonic('000000'), isNull);
+      expect(await pinAuth.isLocked(), isTrue);
+      expect(secBiz.isUnlocked, isFalse);
+      expect(host.lockCalls, greaterThanOrEqualTo(1));
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+
+    test(
+        'P0 #2: wrong-tier PIN in verifySessionPin increments attempts instead of resetting and clears master key',
+        () async {
+      await setupPrimaryWithStandIn();
+      expect(secBiz.sessionDepth, 0);
+
+      // Accumulate 2 failed attempts first.
+      expect(await secBiz.verifySessionPin('000000'), isFalse);
+      expect(await secBiz.verifySessionPin('000000'), isFalse);
+      expect(pinAuth.pinAttempts, 2);
+
+      // Entering stand-in PIN while in depth-0 session must fail, increment
+      // attempts (2 -> 3), and leave no cached master key.
+      expect(await secBiz.verifySessionPin(standInPin), isFalse);
+      expect(pinAuth.pinAttempts, 3);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      // Two more wrong-tier attempts exhaust budget and lock the session.
+      expect(await secBiz.verifySessionPin(standInPin), isFalse);
+      expect(await secBiz.verifySessionPin(standInPin), isFalse);
+      expect(await pinAuth.isLocked(), isTrue);
+      expect(secBiz.isUnlocked, isFalse);
+    });
+
+    test('P0 #2: session PIN operations lock session when already locked out',
+        () async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      pinAuth.lockedOut = true;
+
+      expect(await secBiz.verifySessionPin(mainPin), isFalse);
+      expect(secBiz.isUnlocked, isFalse);
+      expect(host.lockCalls, greaterThanOrEqualTo(1));
+    });
+
+    test('P0 #2: master key is cleared after all PIN-gated operations',
+        () async {
+      await setupPrimaryWithStandIn();
+      expect(pinAuth.lastMasterKey, isNull);
+
+      expect(await secBiz.verifySessionPin(mainPin), isTrue);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      await secBiz.addVault(thirdMnemonic, pin: mainPin);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      await secBiz.updateStandInMode(mode: StandInMode.wipe, pin: mainPin);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      await secBiz.updateStandInPin(oldPin: standInPin, newPin: '888888');
+      pinAuth.credentialPins.remove(standInPin);
+      pinAuth.credentialPins['888888'] = 1;
+      expect(pinAuth.lastMasterKey, isNull);
+
+      final secondVaultId = secBiz.vaults.last.id;
+      await secBiz.removeVault(secondVaultId, pin: mainPin);
+      expect(pinAuth.lastMasterKey, isNull);
+
+      await secBiz.removeStandIn(pin: mainPin);
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+
+    test('P0 #2: unlockWallet rolls back partial session if decryption fails',
+        () async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      final vaultCipher = (await repo.listVaults(depth: 0)).single.mnemonicEncrypted;
+      secBiz.lock();
+
+      pinAuth.undecryptableCiphertexts.add(vaultCipher);
+      await expectLater(
+        secBiz.unlockWallet(mainPin),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(secBiz.isUnlocked, isFalse);
+      expect(secBiz.vaults, isEmpty);
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+
+    test(
+        'P0 #3: configureStandIn authenticates mainPin before calling matchesAnyCredential',
+        () async {
+      await secBiz.setupWallet(testMnemonic, pin: mainPin);
+      pinAuth.calls.clear();
+
+      await expectLater(
+        secBiz.configureStandIn(
+          standInMnemonic,
+          pin: mainPin,
+          mainPin: '000000',
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(
+        pinAuth.calls.where((c) => c.method == 'matchesAnyCredential'),
+        isEmpty,
+      );
+      expect(pinAuth.pinAttempts, 1);
+    });
+
+    test(
+        'P0 #3: updateStandInPin authenticates oldPin before calling matchesAnyCredential',
+        () async {
+      await setupPrimaryWithStandIn();
+      pinAuth.calls.clear();
+
+      await expectLater(
+        secBiz.updateStandInPin(oldPin: '000000', newPin: mainPin),
+        throwsA(isA<StateError>()),
+      );
+      expect(
+        pinAuth.calls.where((c) => c.method == 'matchesAnyCredential'),
+        isEmpty,
+      );
+      expect(pinAuth.pinAttempts, 1);
+    });
+
+    test(
+        'P0 #3: stand-in updatePin colliding with primary PIN does not leak existence and consumes attempt',
+        () async {
+      await setupPrimaryWithStandIn();
+      secBiz.lock();
+      await secBiz.unlockWallet(standInPin);
+      expect(secBiz.sessionDepth, 1);
+
+      await expectLater(
+        secBiz.updatePin(standInPin, mainPin),
+        throwsA(predicate((e) =>
+            e is StateError &&
+            !e.message.toString().toLowerCase().contains('already in use') &&
+            !e.message.toString().toLowerCase().contains('another wallet'))),
+      );
+      expect(pinAuth.pinAttempts, 1);
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+
+    test(
+        'P0 #3: stand-in configureStandIn colliding with primary PIN hides existence and consumes attempt',
+        () async {
+      await setupPrimaryWithStandIn();
+      secBiz.lock();
+      await secBiz.unlockWallet(standInPin);
+      expect(secBiz.sessionDepth, 1);
+
+      await expectLater(
+        secBiz.configureStandIn(
+          thirdMnemonic,
+          pin: mainPin,
+          mainPin: standInPin,
+        ),
+        throwsA(predicate((e) =>
+            e is StateError &&
+            !e.message.toString().toLowerCase().contains('already in use') &&
+            !e.message.toString().toLowerCase().contains('another wallet'))),
+      );
+      expect(pinAuth.pinAttempts, 1);
+      expect(pinAuth.lastMasterKey, isNull);
+    });
+
+    test('P0 #3: maxNormalVaults cap is enforced uniformly in stand-in tiers',
+        () async {
+      await setupPrimaryWithStandIn();
+      secBiz.lock();
+      await secBiz.unlockWallet(standInPin);
+      expect(secBiz.sessionDepth, 1);
+
+      // 1st vault already exists; 2nd succeeds.
+      await secBiz.addVault(thirdMnemonic, pin: standInPin);
+      expect(await repo.listVaults(depth: 1), hasLength(2));
+
+      // 3rd vault hits the same maxNormalVaults cap as depth 0.
+      await expectLater(
+        secBiz.addVault(fourthMnemonic, pin: standInPin),
+        throwsA(predicate((e) =>
+            e is StateError && e.message.toString().contains('Vault limit'))),
+      );
+    });
+
+    test('P0 #3: configureStandIn at maxDepth does not disclose depth limit',
+        () async {
+      await setupPrimaryWithStandIn();
+      secBiz.lock();
+      await secBiz.unlockWallet(standInPin);
+      await secBiz.configureStandIn(
+        thirdMnemonic,
+        pin: nestedPin,
+        mainPin: standInPin,
+      );
+      pinAuth.credentialPins[nestedPin] = 2;
+      secBiz.lock();
+      await secBiz.unlockWallet(nestedPin);
+      expect(secBiz.sessionDepth, maxDepth);
+
+      // First verify wrong PIN fails auth (no depth disclosure either way).
+      await expectLater(
+        secBiz.configureStandIn(
+          fourthMnemonic,
+          pin: '999999',
+          mainPin: '000000',
+        ),
+        throwsA(predicate((e) =>
+            e is StateError &&
+            !e.message.toString().contains('depth') &&
+            !e.message.toString().contains('(2)'))),
+      );
+
+      // Even with valid depth-2 PIN, error does not disclose depth cap.
+      await expectLater(
+        secBiz.configureStandIn(
+          fourthMnemonic,
+          pin: '999999',
+          mainPin: nestedPin,
+        ),
+        throwsA(predicate((e) =>
+            e is StateError &&
+            !e.message.toString().toLowerCase().contains('depth') &&
+            !e.message.toString().contains('(2)'))),
+      );
       expect(pinAuth.lastMasterKey, isNull);
     });
   });

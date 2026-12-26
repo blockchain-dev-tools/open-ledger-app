@@ -74,8 +74,14 @@ def transaction(
     contract = varint_field(1, contract_type) + len_field(2, any_param)
     if permission is not None:
         contract += varint_field(5, permission)
-    raw = len_field(11, contract) + varint_field(18, fee_limit)
-    return len_field(1, raw)
+    # 标准 Transaction.raw（raw_data_hex）：field 1 为 2B ref_block_bytes，
+    # field 11 为 repeated Contract，field 18 为 fee_limit。
+    raw = (
+        len_field(1, b"\xab\xcd")
+        + len_field(11, contract)
+        + varint_field(18, fee_limit)
+    )
+    return raw
 
 
 def transfer_tx(amount: int) -> bytes:

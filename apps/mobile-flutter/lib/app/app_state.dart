@@ -144,33 +144,7 @@ class AppState extends ChangeNotifier {
     _hasWallet = await ws.hasWallet();
 
     // Create (or recreate) BleSession now that we have the wallet service.
-    _bleSession?.dispose();
-    _bleSession = BleSession(
-      walletService: ws,
-      apduHandler: _apduHandler,
-      signConfirmation: _signConfirmation,
-      chainHost: _chainHostBridge,
-    );
-    _bleSession!.onWalletLocked = () {
-      // A pending confirmation cannot be approved without a seed: answer the
-      // host with SECURITY_STATUS_NOT_SATISFIED (best effort) and dismiss it.
-      final hadPending = _signConfirmation.pendingRequest != null ||
-          _signConfirmation.pendingAddressRequest != null;
-      final ble = _blePeripheral;
-      if (hadPending && ble != null) {
-        final resp = ApduResponse(data: null, sw1: 0x69, sw2: 0x82);
-        unawaited(ble.sendApduResponse(resp.toBytes()));
-      }
-      _signConfirmation.cancelPending();
-      // A new BleSession starts unsuppressed; mirror the current state in case
-      // a confirmation is still pending across a wallet re-resolution.
-      setIdleLockSuppressed(false);
-      _signConfirmation.clearHistory();
-      _historyLoadedForVault = null;
-      notifyListeners();
-      onLocked?.call();
-    };
-    _bleSession!.setIdleLockSuppressed(_idleLockSuppressed);
+    _rebuildBleSession(ws);
     // Keep the BLE signing context in step with the active vault: a connected
     // host must never sign with the previous vault's seed after a switch or
     // removal (the callback also drops any in-flight tx assembly).
@@ -260,11 +234,47 @@ class AppState extends ChangeNotifier {
   final UrBridge _urBridge = UrBridge();
   IUrCodec get urCodec => _urBridge;
 
-  /// Seed handed to the QR prototype pages — the **unlocked vault seed**, so
-  /// the accounts a host derives match this wallet. `null` outside debug
-  /// builds or while the vault is locked, so release never exposes the
-  /// QRs-screen entry points and a locked vault cannot export.
-  String? get qrPrototypeSeedHex => kDebugMode ? _walletService?.seedHex : null;
+  /// Seed handed to the QR pages as fallback when the native [ChainHostBridge]
+  /// is unavailable (unit tests / older native libs). When [ChainHostBridge] is
+  /// available, secrets live in Rust `Zeroizing` memory and this returns `null`
+  /// while the QR flow still runs via [chainHost].
+  String? get qrPrototypeSeedHex => _walletService?.seedHex;
+
+  /// Creates (or recreates) [_bleSession] bound to [ws] and attaches the
+  /// current peripheral if one is already mounted.
+  void _rebuildBleSession(IWalletService ws) {
+    _bleSession?.dispose();
+    _bleSession = BleSession(
+      walletService: ws,
+      apduHandler: _apduHandler,
+      signConfirmation: _signConfirmation,
+      chainHost: _chainHostBridge,
+    );
+    _bleSession!.onWalletLocked = () {
+      // A pending confirmation cannot be approved without a seed: answer the
+      // host with SECURITY_STATUS_NOT_SATISFIED (best effort) and dismiss it.
+      final hadPending = _signConfirmation.pendingRequest != null ||
+          _signConfirmation.pendingAddressRequest != null;
+      final ble = _blePeripheral;
+      if (hadPending && ble != null) {
+        final resp = ApduResponse(data: null, sw1: 0x69, sw2: 0x82);
+        unawaited(ble.sendApduResponse(resp.toBytes()));
+      }
+      _signConfirmation.cancelPending();
+      _signConfirmation.clearLastSignResult();
+      // A new BleSession starts unsuppressed; mirror the current state in case
+      // a confirmation is still pending across a wallet re-resolution.
+      setIdleLockSuppressed(false);
+      _signConfirmation.clearHistory();
+      _historyLoadedForVault = null;
+      notifyListeners();
+      onLocked?.call();
+    };
+    _bleSession!.setIdleLockSuppressed(_idleLockSuppressed);
+    if (_blePeripheral != null) {
+      _bleSession!.blePeripheral = _blePeripheral;
+    }
+  }
 
   set blePeripheral(IBlePeripheral? bp) {
     _blePeripheral = bp;
@@ -360,6 +370,15 @@ class AppState extends ChangeNotifier {
         approved: approved);
   }
 
+  /// The pending sign request timed out (60-second window elapsed).
+  ///
+  /// Delegates to [SignConfirmation.timeoutSign] so the host receives terminal
+  /// SW `0x6400` and any parked Rust review is discarded.
+  Future<void> timeoutSign() async {
+    await _signConfirmation.timeoutSign();
+    notifyListeners();
+  }
+
   /// Clear the last sign result (after the result screen is dismissed).
   void clearLastSignResult() {
     _signConfirmation.clearLastSignResult();
@@ -392,6 +411,15 @@ class AppState extends ChangeNotifier {
       await _blePeripheral?.sendApduResponse(bytes);
       return bytes;
     });
+    notifyListeners();
+  }
+
+  /// The pending address-display request timed out (60-second window elapsed).
+  ///
+  /// Delegates to [SignConfirmation.timeoutAddress] so the host receives
+  /// terminal SW `0x6400` and any parked Rust review is discarded.
+  Future<void> timeoutAddress() async {
+    await _signConfirmation.timeoutAddress();
     notifyListeners();
   }
 
@@ -474,6 +502,23 @@ class AppState extends ChangeNotifier {
   void _onActiveVaultChanged() {
     _bleSession?.onActiveVaultChanged();
     _historyLoadedForVault = null;
+    if (!(_walletService?.isUnlocked ?? false)) {
+      // Session locked externally (e.g. PinGate 5-attempt lockout in WalletBiz):
+      // clear pending reviews, history, and cached signature results (P0 #1).
+      final hadPending = _signConfirmation.pendingRequest != null ||
+          _signConfirmation.pendingAddressRequest != null;
+      final ble = _blePeripheral;
+      if (hadPending && ble != null) {
+        final resp = ApduResponse(data: null, sw1: 0x69, sw2: 0x82);
+        unawaited(ble.sendApduResponse(resp.toBytes()));
+      }
+      _signConfirmation.cancelPending();
+      _signConfirmation.clearHistory();
+      _signConfirmation.clearLastSignResult();
+      setIdleLockSuppressed(false);
+      notifyListeners();
+      return;
+    }
     unawaited(loadHistory());
   }
 
@@ -496,7 +541,24 @@ class AppState extends ChangeNotifier {
   /// Backs the unlock screen's "forgot PIN → reset": the user is locked out,
   /// so the session scope is meaningless — the whole device must be cleared.
   Future<void> resetWallet() async {
+    await _bleSession?.stopAdvertising();
+    _signConfirmation.cancelPending();
+    _signConfirmation.clearLastSignResult();
+    setIdleLockSuppressed(false);
+    _apduHandler.setCurrentApp(null);
+    _chainHostBridge.clearUrDedup();
+    _chainHostBridge.lock();
     await _walletService?.resetAll();
+    _hasWallet = false;
+    final ws = _walletService;
+    if (ws != null) {
+      // Recreating BleSession cancels background/idle timers and drops any
+      // cached seed hex while keeping the app ready for a fresh wallet setup.
+      _rebuildBleSession(ws);
+    } else {
+      _bleSession?.dispose();
+      _bleSession = null;
+    }
     await clearHistory();
     notifyListeners();
   }

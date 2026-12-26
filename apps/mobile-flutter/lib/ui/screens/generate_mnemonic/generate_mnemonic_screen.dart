@@ -47,7 +47,7 @@ class _GenerateMnemonicScreenState extends State<GenerateMnemonicScreen> {
   /// Navigates to the verification screen with the mnemonic and optional passphrase.
   void _continue() {
     final passphrase = _passphraseController.text.trim();
-    context.go('/verify-mnemonic', extra: {
+    context.push('/verify-mnemonic', extra: {
       'mnemonic': widget.mnemonic,
       'passphrase': passphrase,
     });
@@ -71,6 +71,8 @@ class _GenerateMnemonicScreenState extends State<GenerateMnemonicScreen> {
         leading: neoBackButton(c, onPressed: () {
           if (context.canPop()) {
             context.pop();
+          } else {
+            context.go('/entropy');
           }
         }),
         darkBackground: c.bg,

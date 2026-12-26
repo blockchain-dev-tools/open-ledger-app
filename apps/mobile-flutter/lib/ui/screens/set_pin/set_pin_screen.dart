@@ -421,6 +421,12 @@ class _SetPinScreenState extends State<SetPinScreen> {
                         onTap: () {
                           if (context.canPop()) {
                             context.pop();
+                          } else {
+                            context.go(
+                              widget.addVault || !widget.isCreateMode
+                                  ? '/'
+                                  : '/welcome',
+                            );
                           }
                         },
                       ),

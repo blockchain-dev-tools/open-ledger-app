@@ -358,14 +358,15 @@ class SignConfirmation {
     onRequestResolved?.call();
   }
 
-  /// Backstop for a signing request the confirmation UI never resolved.
+  /// Resolve a pending signing request as timed out (contract I2).
   ///
-  /// Answers the host with [Sw.executionError] (device-side timeout),
-  /// records the timeout in history, and triggers [onRequestResolved].
-  /// A resolution already in flight ([_isResolving]) wins, and a missing
-  /// pending request makes this a no-op, so the screen's 60s countdown and
-  /// this backstop can never both answer the same request.
-  Future<void> onSignBackstopTimeout() async {
+  /// Discards the parked Rust review, answers the host with [Sw.executionError]
+  /// (`0x6400`), records the timeout in history, and triggers
+  /// [onRequestResolved]. Used by both the 60s confirmation screen countdown
+  /// and the 65s backstop ([onSignBackstopTimeout]). A resolution already in
+  /// flight ([_isResolving]) wins, so the countdown, user tap, and backstop can
+  /// never both answer the same request.
+  Future<void> timeoutSign() async {
     final req = _pendingRequest;
     if (req == null || _isResolving) return;
     _isResolving = true;
@@ -391,10 +392,12 @@ class SignConfirmation {
     onRequestResolved?.call();
   }
 
-  /// Backstop for an address-display request the confirmation UI never
-  /// resolved. Answers [Sw.executionError] and triggers
-  /// [onAddressRequestResolved]; address requests carry no history entry.
-  Future<void> onAddressBackstopTimeout() async {
+  /// Resolve a pending address-display request as timed out (contract I2).
+  ///
+  /// Discards the parked Rust review, answers [Sw.executionError] (`0x6400`),
+  /// and triggers [onAddressRequestResolved]; address requests carry no history
+  /// entry.
+  Future<void> timeoutAddress() async {
     final req = _pendingAddress;
     if (req == null || _isResolving) return;
     _isResolving = true;
@@ -407,6 +410,16 @@ class SignConfirmation {
     _isResolving = false;
     onAddressRequestResolved?.call();
   }
+
+  /// Backstop for a signing request the confirmation UI never resolved.
+  ///
+  /// Delegates to [timeoutSign] so backstop and UI timeout produce identical
+  /// `0x6400` terminal outcomes.
+  Future<void> onSignBackstopTimeout() => timeoutSign();
+
+  /// Backstop for an address-display request the confirmation UI never
+  /// resolved. Delegates to [timeoutAddress].
+  Future<void> onAddressBackstopTimeout() => timeoutAddress();
 
   /// Resolve whatever is pending before a new request replaces it.
   ///

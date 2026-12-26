@@ -78,6 +78,8 @@ class BleSession {
 
   IBlePeripheral? _blePeripheral;
   StreamSubscription<Uint8List>? _apduSub;
+  StreamSubscription<BleState>? _stateSub;
+  BleState? _lastBleState;
   String? _seedHex;
 
   // ── Constructor ──────────────────────────────────────────────────────
@@ -108,14 +110,36 @@ class BleSession {
   set blePeripheral(IBlePeripheral? bp) {
     _apduSub?.cancel();
     _apduSub = null;
+    _stateSub?.cancel();
+    _stateSub = null;
+    _lastBleState = null;
     _seedHex = null;
     _chainHost?.setSeed(null);
 
     _blePeripheral = bp;
 
     if (bp != null) {
+      _lastBleState = bp.state;
       _apduSub = bp.apduStream.listen(_onRawApdu);
+      _stateSub = bp.stateStream.listen(_onBleStateChanged);
       trySetApduContext();
+    }
+  }
+
+  /// Handles BLE link state transitions (I9): when the active central
+  /// disconnects, cancel any pending confirmation and reopen the active Rust
+  /// module session (dropping partial APDU / EIP-712 buffers without touching
+  /// the unlocked wallet seed).
+  void _onBleStateChanged(BleState next) {
+    final previous = _lastBleState;
+    _lastBleState = next;
+    if (previous == BleState.connected && next != BleState.connected) {
+      _signConfirmation.cancelPending();
+      if (_chainHost?.isAvailable ?? false) {
+        // Empty moduleId tells Rust `chain_host_open_app` to `host.reopen()`
+        // the active module cleanly without clearing the held seed.
+        _chainHost!.openApp('');
+      }
     }
   }
 
@@ -546,6 +570,9 @@ class BleSession {
     _cancelIdleTimer();
     _apduSub?.cancel();
     _apduSub = null;
+    _stateSub?.cancel();
+    _stateSub = null;
+    _lastBleState = null;
     _seedHex = null;
     _blePeripheral = null;
   }

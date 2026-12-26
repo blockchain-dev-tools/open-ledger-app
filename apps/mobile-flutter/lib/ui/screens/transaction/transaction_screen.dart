@@ -76,7 +76,7 @@ class _TransactionScreenState extends State<TransactionScreen> {
   Future<void> _onTimeout() async {
     final appState = _appState;
     if (appState == null) return; // Preview mode: no auto-dismiss.
-    await appState.rejectSign();
+    await appState.timeoutSign();
     if (mounted) {
       context.go('/');
     }

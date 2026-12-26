@@ -76,7 +76,7 @@ class _AddressConfirmScreenState extends State<AddressConfirmScreen> {
   Future<void> _onTimeout() async {
     final appState = _appState;
     if (appState == null) return; // Preview mode: no auto-dismiss.
-    await appState.rejectAddress();
+    await appState.timeoutAddress();
     if (mounted) context.go('/');
   }
 

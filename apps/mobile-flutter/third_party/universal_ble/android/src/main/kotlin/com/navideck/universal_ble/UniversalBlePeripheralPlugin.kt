@@ -412,7 +412,10 @@ class UniversalBlePeripheralPlugin(
             super.onMtuChanged(device, mtu)
             device?.address?.let { address ->
                 synchronized(mtuByDeviceId) { mtuByDeviceId[address] = mtu }
-                handler.post { callback.onMtuChange(address, mtu.toLong()) {} }
+                // Android 回调的是含 3B ATT 头的链路 ATT_MTU，与 iOS 的
+                // maximumUpdateValueLength 对齐为通知载荷上限（ATT_MTU - 3，下限 20）。
+                val payloadMtu = (mtu - 3).coerceAtLeast(20)
+                handler.post { callback.onMtuChange(address, payloadMtu.toLong()) {} }
             }
         }
 

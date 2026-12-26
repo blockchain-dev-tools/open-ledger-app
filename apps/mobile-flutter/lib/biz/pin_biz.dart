@@ -111,15 +111,32 @@ class PinBiz {
   /// Match [pin] against every tier verifier and return the matched `depth`, or
   /// `null` when nothing matches.
   ///
-  /// **Side effects:** on a match caches the master key (see [lastMasterKey])
-  /// and resets the attempt counter; otherwise clears it and increments.
+  /// When [expectedDepth] is provided (session-scoped re-verification), only a
+  /// match on that exact tier succeeds: hitting a different tier's PIN is
+  /// treated as a failed attempt (attempt counter increments, master key is NOT
+  /// cached) so another tier's PIN can neither reset the lockout budget nor
+  /// leave its master key resident in memory (I5 / I7).
+  ///
+  /// **Lockout guard (I7):** throws [StateError] immediately if the persisted
+  /// failure budget ([maxPinAttempts]) is already exhausted.
+  ///
+  /// **Side effects:** on an accepted match caches the master key (see
+  /// [lastMasterKey]) and resets the attempt counter; otherwise clears it and
+  /// increments.
   ///
   /// Work is constant: one PBKDF2 (the derivation does not depend on the tier)
   /// plus one AEAD attempt per slot in `0..maxDepth` — real verifier when
   /// configured, [_dummyVerifier] otherwise — and the loop never short-circuits.
-  Future<int?> matchCredential(String pin) async {
+  Future<int?> matchCredential(String pin, {int? expectedDepth}) async {
     await _ensurePinAttemptsLoaded();
     _lastMasterKey = null;
+
+    if (_pinAttempts >= maxPinAttempts) {
+      throw StateError(
+        'Wallet is locked after $maxPinAttempts failed attempts. '
+        'Reset the wallet and import your mnemonic to recover.',
+      );
+    }
 
     final masterKey = await deriveKey(pin);
     final verifyKeyHex = verifyKey(masterKey);
@@ -137,30 +154,48 @@ class PinBiz {
       }
     }
 
-    if (matched == null) {
+    final accepted =
+        matched != null && (expectedDepth == null || matched == expectedDepth);
+    if (!accepted) {
+      _lastMasterKey = null;
       await incrementPinAttempts();
-    } else {
-      _lastMasterKey = masterKey;
-      await resetPinAttempts();
+      return null;
     }
+
+    _lastMasterKey = masterKey;
+    await resetPinAttempts();
     return matched;
   }
 
   /// Whether [pin] matches any configured tier, with **no** effect on the
   /// failed-attempt counter and no master key cached. Used to enforce global
-  /// PIN uniqueness.
+  /// PIN uniqueness **after** the caller has already authenticated the active
+  /// session PIN.
+  ///
+  /// Guarded by [isLocked] and probes every slot in constant work without
+  /// short-circuiting.
   Future<bool> matchesAnyCredential(String pin) async {
+    await _ensurePinAttemptsLoaded();
+    if (_pinAttempts >= maxPinAttempts) {
+      throw StateError(
+        'Wallet is locked after $maxPinAttempts failed attempts. '
+        'Reset the wallet and import your mnemonic to recover.',
+      );
+    }
     final masterKey = await deriveKey(pin);
     final verifyKeyHex = verifyKey(masterKey);
+    var matched = false;
     for (var d = 0; d <= maxDepth; d++) {
       final cred = await _repo.getCredential(d);
-      if (cred == null) continue;
-      if (_crypto.aeadDecryptWithKey(cred.verifier, verifyKeyHex) ==
-          tierVerifyPlaintext) {
-        return true;
+      final opened = _crypto.aeadDecryptWithKey(
+        cred?.verifier ?? _dummyVerifier,
+        verifyKeyHex,
+      );
+      if (cred != null && opened == tierVerifyPlaintext) {
+        matched = true;
       }
     }
-    return false;
+    return matched;
   }
 
   /// Whether [pin] matches any configured credential.

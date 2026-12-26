@@ -40,6 +40,7 @@ class PrivateKeyQrScreen extends StatefulWidget {
     required this.account,
     this.exportService,
     this.screenSecurity,
+    this.onLockWallet,
     this.encodedPrivateKey,
     this.encodingLabel,
     this.previewSeconds,
@@ -54,6 +55,10 @@ class PrivateKeyQrScreen extends StatefulWidget {
   /// Screenshot / recents-thumbnail block held while this screen is mounted
   /// (ADR-011 §6).
   final IScreenSecurity? screenSecurity;
+
+  /// Optional extra lock hook invoked on PIN lockout before navigating to
+  /// `/unlock` (in addition to `WalletBiz` auto-locking on the 5th failure).
+  final VoidCallback? onLockWallet;
 
   /// Preview-only key, shown verbatim when [exportService] is null.
   final String? encodedPrivateKey;
@@ -112,9 +117,10 @@ class _PrivateKeyQrScreenState extends State<PrivateKeyQrScreen> {
                     PinGate(
                       exportService: exportService,
                       keyPrefix: 'export-private-key-pin',
-                      // Locked out: leave this pushed route for the unlock
-                      // screen's lockout view — the only reset exit (T-003).
+                      // Locked out: ensure full wallet lock runs before leaving
+                      // for the unlock screen's lockout view (I3 / I5 / I7).
                       onLockedOut: () {
+                        widget.onLockWallet?.call();
                         if (mounted) context.go('/unlock');
                       },
                       onUnlocked: (pin) async {
@@ -278,14 +284,14 @@ class _PrivateKeyQrScreenState extends State<PrivateKeyQrScreen> {
 
   /// The encoded key, obscured until the eye button reveals it.
   ///
-  /// Light frames it as a neo code block (the same treatment addresses and hex
-  /// get elsewhere), dark keeps the original bare, selectable text. Lives
-  /// inside the [PrivacyShield] body, so the lifecycle cover hides it too.
+  /// Non-selectable [Text] (contract I13: private keys must not be copyable to
+  /// the system clipboard or shared via `ACTION_PROCESS_TEXT`). Lives inside
+  /// the [PrivacyShield] body, so the lifecycle cover hides it too.
   Widget _buildKeyReveal(ColorTokens c, String key) {
     // A fixed run of bullets, so the ciphertext length is not leaked.
     final display = _keyVisible ? key : List<String>.filled(24, '●').join();
 
-    final value = SelectableText(
+    final value = Text(
       display,
       style: TextStyle(
         color: c.text,

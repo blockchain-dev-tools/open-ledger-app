@@ -56,6 +56,11 @@ class BlePeripheralUniversal implements IBlePeripheral {
   static const int _tagGetMtu = 0x08;
 
   static const int _defaultMtu = 20;
+  static const int _minMtu = 20;
+  static const int _maxMtu = 514;
+  static const int _maxIncomingApduBytes = 36 * 1024;
+  static const int _maxIncomingChunks = 2048;
+  static const int _attAppError = 0x80;
 
   /// Budget for the user to answer the system "turn Bluetooth on" dialog.
   static const Duration _bluetoothPromptTimeout = Duration(minutes: 2);
@@ -498,22 +503,24 @@ class BlePeripheralUniversal implements IBlePeripheral {
       UniversalBlePeripheral.connectionStateStream.listen((e) {
         _log('Device ${e.deviceId} ${e.connected ? "connected" : "disconnected"}');
         if (e.connected) {
+          if (_connectedDeviceId != null && _connectedDeviceId != e.deviceId) {
+            _log('⚠ Ignoring connection from secondary central ${e.deviceId} '
+                '(active=$_connectedDeviceId)');
+            return;
+          }
           _connectedDeviceId = e.deviceId;
           _transition(BleState.connected);
         } else if (e.deviceId == _connectedDeviceId) {
-          _connectedDeviceId = null;
-          _bufferedResponse = null;
-          _incomingChunks.clear();
-          _incomingTotalLen = 0;
-          _transition(BleState.broadcasting);
+          _resetConnectionState();
         }
       }),
     );
 
     _subscriptions.add(
       UniversalBlePeripheral.mtuChangedStream.listen((e) {
-        _mtu = e.mtu;
-        _log('MTU changed: ${e.mtu}');
+        final clamped = e.mtu.clamp(_minMtu, _maxMtu);
+        _mtu = clamped;
+        _log('MTU changed: raw=${e.mtu}, payload=$clamped');
       }),
     );
 
@@ -521,6 +528,16 @@ class BlePeripheralUniversal implements IBlePeripheral {
       UniversalBlePeripheral.characteristicSubscriptionStream.listen((e) {
         _log('${e.deviceId} ${e.isSubscribed ? "subscribed to" : "unsubscribed from"} '
             '${e.characteristicId}');
+        if (!e.isSubscribed &&
+            e.deviceId == _connectedDeviceId &&
+            e.characteristicId.toLowerCase() ==
+                bleApduResponseCharacteristicUuid.toLowerCase() &&
+            (Platform.isIOS || Platform.isMacOS)) {
+          // CoreBluetooth does not emit peripheral-side disconnect events;
+          // unsubscribing from the response notify characteristic signals
+          // central disconnect on Apple platforms.
+          _resetConnectionState();
+        }
       }),
     );
 
@@ -541,6 +558,11 @@ class BlePeripheralUniversal implements IBlePeripheral {
     int offset,
     Uint8List? value,
   ) {
+    if (_connectedDeviceId != null && _connectedDeviceId != deviceId) {
+      _log('⚠ Rejecting GATT write from non-active device $deviceId '
+          '(active=$_connectedDeviceId)');
+      return PeripheralWriteRequestResult(status: _attAppError);
+    }
     _connectedDeviceId ??= deviceId;
 
     if (value == null || value.isEmpty) {
@@ -551,15 +573,16 @@ class BlePeripheralUniversal implements IBlePeripheral {
 
     final tag = value[0];
     if (tag == _tagGetMtu) {
-      _log('GET_MTU received, MTU=$_mtu');
+      final effectiveMtu = _mtu.clamp(_minMtu, _maxMtu);
+      _log('GET_MTU received, MTU=$effectiveMtu');
       final reply = Uint8List.fromList([
         _tagGetMtu,
         0x00,
         0x00,
         0x00,
         0x02,
-        (_mtu >> 8) & 0xFF,
-        _mtu & 0xFF,
+        (effectiveMtu >> 8) & 0xFF,
+        effectiveMtu & 0xFF,
       ]);
       UniversalBlePeripheral.updateCharacteristicValue(
         characteristicId: bleApduResponseCharacteristicUuid,
@@ -581,6 +604,10 @@ class BlePeripheralUniversal implements IBlePeripheral {
     int offset,
     Uint8List? value,
   ) {
+    if (_connectedDeviceId == null || _connectedDeviceId != deviceId) {
+      _log('⚠ Ignoring GATT read from non-active device $deviceId');
+      return PeripheralReadRequestResult(value: Uint8List(0));
+    }
     final buffered = _bufferedResponse;
     if (buffered == null) {
       return PeripheralReadRequestResult(value: Uint8List(0));
@@ -609,23 +636,42 @@ class BlePeripheralUniversal implements IBlePeripheral {
     int headerSize;
     int totalLen;
 
-    if (seqIndex == 0 && chunk.length >= 5) {
+    if (seqIndex == 0) {
+      if (chunk.length < 5) {
+        _log('⚠ APDU first fragment too short: ${chunk.length} bytes');
+        _clearIncomingBuffer();
+        return;
+      }
       totalLen = (chunk[3] << 8) | chunk[4];
       headerSize = 5;
+      if (totalLen <= 0 || totalLen > _maxIncomingApduBytes) {
+        _log('⚠ APDU fragment: invalid total_len=$totalLen (max=$_maxIncomingApduBytes)');
+        _clearIncomingBuffer();
+        return;
+      }
       _incomingTotalLen = totalLen;
       _incomingChunks.clear();
       _log('APDU incoming: total_len=$totalLen, seq=$seqIndex, '
           'payload=${chunk.length - headerSize} bytes');
     } else {
+      if (_incomingTotalLen <= 0 || !_incomingChunks.containsKey(0)) {
+        _log('⚠ APDU continuation seq=$seqIndex ignored without seq=0');
+        return;
+      }
+      if (seqIndex >= _maxIncomingChunks ||
+          _incomingChunks.length >= _maxIncomingChunks) {
+        _log('⚠ APDU fragment seq=$seqIndex exceeds max chunks ($_maxIncomingChunks)');
+        _clearIncomingBuffer();
+        return;
+      }
       totalLen = _incomingTotalLen;
       headerSize = 3;
+      if (chunk.length <= headerSize) {
+        _log('⚠ APDU continuation seq=$seqIndex has empty payload');
+        return;
+      }
       _log('APDU incoming: seq=$seqIndex, '
           'payload=${chunk.length - headerSize} bytes');
-    }
-
-    if (totalLen <= 0) {
-      _log('⚠ APDU fragment: invalid total_len=$totalLen');
-      return;
     }
 
     _incomingChunks[seqIndex] = Uint8List.sublistView(chunk, headerSize);
@@ -633,6 +679,11 @@ class BlePeripheralUniversal implements IBlePeripheral {
     var accumulatedLen = 0;
     for (final entry in _incomingChunks.entries) {
       accumulatedLen += entry.value.length;
+    }
+    if (accumulatedLen > totalLen + _maxMtu) {
+      _log('⚠ APDU accumulated bytes ($accumulatedLen) exceed total_len ($totalLen)');
+      _clearIncomingBuffer();
+      return;
     }
 
     if (accumulatedLen >= totalLen) {
@@ -642,6 +693,12 @@ class BlePeripheralUniversal implements IBlePeripheral {
 
   void _emitCompleteApdu(int totalLen) {
     final sortedKeys = _incomingChunks.keys.toList()..sort();
+    for (var i = 0; i < sortedKeys.length; i++) {
+      if (sortedKeys[i] != i) {
+        // Missing an earlier fragment; wait until contiguous 0..N arrive.
+        return;
+      }
+    }
     final buffer = Uint8List(totalLen);
     var offset = 0;
 
@@ -654,8 +711,7 @@ class BlePeripheralUniversal implements IBlePeripheral {
       if (offset >= totalLen) break;
     }
 
-    _incomingChunks.clear();
-    _incomingTotalLen = 0;
+    _clearIncomingBuffer();
 
     _log('APDU command received: ${_bytesToHex(buffer)}');
 
@@ -667,7 +723,7 @@ class BlePeripheralUniversal implements IBlePeripheral {
   // ── APDU fragmentation (outgoing) ────────────────────────────────────
 
   List<Uint8List> _fragmentOutgoingApdu(Uint8List apdu) {
-    final mtu = _mtu > 0 ? _mtu : _defaultMtu;
+    final mtu = _mtu.clamp(_minMtu, _maxMtu);
     final totalLen = apdu.length;
     final fragments = <Uint8List>[];
 
@@ -678,6 +734,9 @@ class BlePeripheralUniversal implements IBlePeripheral {
       final isFirst = seqIndex == 0;
       final headerSize = isFirst ? 5 : 3;
       final maxPayload = mtu - headerSize;
+      if (maxPayload <= 0) {
+        throw StateError('Invalid BLE payload MTU: $mtu');
+      }
       final remaining = totalLen - offset;
       final payloadSize = remaining < maxPayload ? remaining : maxPayload;
 
@@ -702,6 +761,19 @@ class BlePeripheralUniversal implements IBlePeripheral {
   }
 
   // ── Private helpers ──────────────────────────────────────────────────
+
+  void _clearIncomingBuffer() {
+    _incomingChunks.clear();
+    _incomingTotalLen = 0;
+  }
+
+  void _resetConnectionState() {
+    _connectedDeviceId = null;
+    _bufferedResponse = null;
+    _mtu = _defaultMtu;
+    _clearIncomingBuffer();
+    _transition(_wantsAdvertising ? BleState.broadcasting : BleState.idle);
+  }
 
   void _transition(BleState next) {
     if (_state == next) return;

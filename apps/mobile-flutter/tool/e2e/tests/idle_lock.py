@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,7 +24,10 @@ from harness.wallet import unlock  # noqa: E402
 # 与 BleSession 的默认 5 分钟一致。
 LOCK_AFTER_SECONDS = 5 * 60
 WAIT_BUFFER_SECONDS = 15
-SLIDE_INTERVAL_SECONDS = 40
+SLIDE_INTERVAL_SECONDS = 60
+# 滑动窗口阶段必须真实跨越 > LOCK_AFTER_SECONDS + WAIT_BUFFER_SECONDS，
+# 否则即使定时器是非滑动的固定 5 分钟也会假绿通过。
+SLIDE_MIN_ELAPSED_SECONDS = LOCK_AFTER_SECONDS + WAIT_BUFFER_SECONDS
 
 
 async def _tap_activity(dev, app) -> None:
@@ -44,13 +48,22 @@ async def run() -> int:
         dev, app = session.dev, session.app
         assert "MainScreen" in await app.screen(), await app.screen()
 
-        # ── 1. 滑动窗口：每 40s 一次操作，跨过两个完整窗口仍不锁 ──────
-        for _ in range(3):
+        # ── 1. 滑动窗口：周期操作并真实跨越 > 1 个完整窗口（>5m15s）仍不锁 ──
+        slide_started = time.monotonic()
+        taps = 0
+        while True:
             await asyncio.sleep(SLIDE_INTERVAL_SECONDS)
             assert "MainScreen" in await app.screen(), "操作间隙被提前锁定"
             await _tap_activity(dev, app)
+            taps += 1
+            elapsed = time.monotonic() - slide_started
+            if elapsed >= SLIDE_MIN_ELAPSED_SECONDS:
+                break
+        assert elapsed > LOCK_AFTER_SECONDS, (
+            f"滑动窗口测试耗时不足：{elapsed:.1f}s <= {LOCK_AFTER_SECONDS}s"
+        )
         assert "MainScreen" in await app.screen(), "有操作时不应锁定"
-        print("  ✓ 滑动窗口：操作持续顺延，未提前锁定")
+        print(f"  ✓ 滑动窗口：{taps} 次操作跨越 {elapsed:.0f}s（>{LOCK_AFTER_SECONDS}s），未提前锁定")
 
         # ── 2. 停止操作 → 满窗口后自动锁 ─────────────────────────────
         screens = await _wait_for_lock(

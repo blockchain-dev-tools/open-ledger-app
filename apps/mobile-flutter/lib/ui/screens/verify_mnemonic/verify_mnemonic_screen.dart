@@ -135,7 +135,7 @@ class _VerifyMnemonicScreenState extends State<VerifyMnemonicScreen> {
         // 一旦清空，`_currentPosition`（= _remainingPositions.first）在本页的
         // 退出转场帧里会读到空列表，抛 `Bad state: No element`。
         if (_remainingPositions.length <= 1) {
-          context.go('/set-pin', extra: widget.creationData);
+          context.push('/set-pin', extra: widget.creationData);
           return;
         }
 
@@ -179,6 +179,8 @@ class _VerifyMnemonicScreenState extends State<VerifyMnemonicScreen> {
         leading: neoBackButton(c, onPressed: () {
           if (context.canPop()) {
             context.pop();
+          } else {
+            context.go('/generate-mnemonic', extra: widget.mnemonic);
           }
         }),
       ),

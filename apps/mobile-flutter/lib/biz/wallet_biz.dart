@@ -203,6 +203,10 @@ class WalletBiz {
     _lastUnlockWiped = false;
     final d = await _pinAuth.matchCredential(pin);
     if (d == null) {
+      _pinAuth.clearMasterKey();
+      if (await _pinAuth.isLocked()) {
+        _lockOnLockout();
+      }
       throw StateError('Incorrect PIN');
     }
     // Consume the key that [matchCredential] derived, so this unlock costs
@@ -212,45 +216,50 @@ class WalletBiz {
       throw StateError('Wallet data corrupted: no session key.');
     }
 
-    final cred = await _repo.getCredential(d);
-    if (cred == null) {
-      throw StateError('Wallet data corrupted: missing credential.');
-    }
-
-    final vaults = await _repo.listVaults(depth: d);
-    if (vaults.isEmpty) {
-      throw StateError('Wallet data corrupted: no vaults found.');
-    }
-
-    // A stand-in may erase the tier it replaced before showing itself. The
-    // mode is read from the tier being entered ([d]) — per-tier storage keeps
-    // a nested `wipe` (configured at depth 2) from being applied when a
-    // depth-1 PIN unlocks.
-    final wiping =
-        d >= 1 && await _repo.getStandInMode(d) == StandInMode.wipe;
-
-    // A wipe is irreversible, so only then is the target tier validated up
-    // front: every vault must decrypt with this tier's credential before a
-    // single vault is destroyed, and a corrupt target must throw without
-    // touching anything (see ADR-009 §7). The non-destructive path decrypts
-    // exactly once, when the session loads below.
-    if (wiping) {
-      for (final v in vaults) {
-        _assertVaultDecryptable(v, vaultKey);
-      }
-      await _clearTier(d - 1);
-      _lastUnlockWiped = true;
-      // Nothing left to erase on the next unlock.
-      await _repo.setStandInMode(d, StandInMode.hide);
-    }
-
-    _beginSession(d, vaults, vaults.first.id);
     try {
-      for (final v in vaults) {
-        await _loadVaultIntoSession(v, vaultKey);
+      final cred = await _repo.getCredential(d);
+      if (cred == null) {
+        throw StateError('Wallet data corrupted: missing credential.');
       }
-      if (_hasHost) {
-        _chainHost!.activateVault(vaults.first.id);
+
+      final vaults = await _repo.listVaults(depth: d);
+      if (vaults.isEmpty) {
+        throw StateError('Wallet data corrupted: no vaults found.');
+      }
+
+      // A stand-in may erase the tier it replaced before showing itself. The
+      // mode is read from the tier being entered ([d]) — per-tier storage keeps
+      // a nested `wipe` (configured at depth 2) from being applied when a
+      // depth-1 PIN unlocks.
+      final wiping =
+          d >= 1 && await _repo.getStandInMode(d) == StandInMode.wipe;
+
+      // A wipe is irreversible, so only then is the target tier validated up
+      // front: every vault must decrypt with this tier's credential before a
+      // single vault is destroyed, and a corrupt target must throw without
+      // touching anything (see ADR-009 §7). The non-destructive path decrypts
+      // exactly once, when the session loads below.
+      if (wiping) {
+        for (final v in vaults) {
+          _assertVaultDecryptable(v, vaultKey);
+        }
+        await _clearTier(d - 1);
+        _lastUnlockWiped = true;
+        // Nothing left to erase on the next unlock.
+        await _repo.setStandInMode(d, StandInMode.hide);
+      }
+
+      _beginSession(d, vaults, vaults.first.id);
+      try {
+        for (final v in vaults) {
+          await _loadVaultIntoSession(v, vaultKey);
+        }
+        if (_hasHost) {
+          _chainHost!.activateVault(vaults.first.id);
+        }
+      } catch (_) {
+        _clearSession();
+        rethrow;
       }
     } finally {
       _pinAuth.clearMasterKey();
@@ -314,9 +323,10 @@ class WalletBiz {
 
   /// Add a vault to the **current session's** tier.
   ///
-  /// Works in any session; only the depth-0 tier is capped at
-  /// [maxNormalVaults]. A wallet already present in this tier (same mnemonic
-  /// *and* same passphrase) is rejected — that would be the same wallet twice.
+  /// Works in any session; every tier shares the same [maxNormalVaults] cap so
+  /// stand-in sessions behave identically to the primary session (I14). A
+  /// wallet already present in this tier (same mnemonic *and* same passphrase)
+  /// is rejected — that would be the same wallet twice.
   Future<WalletAccounts> addVault(
     String mnemonic, {
     required String pin,
@@ -327,17 +337,16 @@ class WalletBiz {
     int enigmaLanguage = 0,
   }) async {
     _assertUnlocked();
-    await _requireSessionPin(pin);
-    // [_requireSessionPin] just derived the session key — reuse it instead of
-    // paying for a second PBKDF2.
-    final vaultKey = _pinAuth.lastMasterKey;
-    if (vaultKey == null) throw StateError('Missing session key.');
-
     try {
+      await _requireSessionPin(pin, keepMasterKey: true);
+      // [_requireSessionPin] just derived the session key — reuse it instead of
+      // paying for a second PBKDF2.
+      final vaultKey = _pinAuth.lastMasterKey;
+      if (vaultKey == null) throw StateError('Missing session key.');
+
       final d = _depth!;
       _assertWalletNotInTier(mnemonic, passphrase, vaultKey: vaultKey);
-      if (d == 0 &&
-          (await _repo.listVaults(depth: 0)).length >= maxNormalVaults) {
+      if ((await _repo.listVaults(depth: d)).length >= maxNormalVaults) {
         throw StateError('Vault limit reached ($maxNormalVaults).');
       }
 
@@ -383,23 +392,26 @@ class WalletBiz {
   /// Remove a vault from the current session (re-auth gate).
   Future<void> removeVault(String id, {required String pin}) async {
     _assertUnlocked();
-    await _requireSessionPin(pin);
-    if (_vaults.length <= 1) {
-      throw StateError('Cannot remove the last vault of this session.');
-    }
-    if (!_vaults.any((v) => v.id == id)) {
-      throw StateError('Unknown vault: $id');
-    }
+    try {
+      await _requireSessionPin(pin);
+      if (_vaults.length <= 1) {
+        throw StateError('Cannot remove the last vault of this session.');
+      }
+      if (!_vaults.any((v) => v.id == id)) {
+        throw StateError('Unknown vault: $id');
+      }
 
-    await _repo.deleteVault(id);
-    _vaults = _vaults.where((v) => v.id != id).toList();
-    _mnemonics.remove(id);
-    _seeds.remove(id);
-    _passphrases.remove(id);
-    _chainHost?.removeVaultSession(id);
-    _pinAuth.clearMasterKey();
-    if (_activeVaultId == id) _setActiveVault(_vaults.first.id);
-    onVaultsDestroyed?.call({id});
+      await _repo.deleteVault(id);
+      _vaults = _vaults.where((v) => v.id != id).toList();
+      _mnemonics.remove(id);
+      _seeds.remove(id);
+      _passphrases.remove(id);
+      _chainHost?.removeVaultSession(id);
+      if (_activeVaultId == id) _setActiveVault(_vaults.first.id);
+      onVaultsDestroyed?.call({id});
+    } finally {
+      _pinAuth.clearMasterKey();
+    }
   }
 
   /// Switch the active vault within the current session (no re-auth needed:
@@ -419,18 +431,19 @@ class WalletBiz {
   /// immediately clears the master key so plaintext mnemonics do not need to
   /// remain resident in the Dart heap (I5 / T-034).
   Future<String?> revealMnemonic(String pin) async {
-    final matched = await _pinAuth.matchCredential(pin);
-    if (matched == null || matched != _depth) {
-      _pinAuth.clearMasterKey();
-      return null;
-    }
+    final d = _depth;
+    if (d == null) return null;
     try {
+      final ok = await _verifyTierPin(pin, d, keepMasterKey: true);
+      if (!ok) return null;
       final cached = mnemonic;
       if (cached != null) return cached;
       final vault = activeVault;
       final vaultKey = _pinAuth.lastMasterKey;
       if (vault == null || vaultKey == null) return null;
       return _pinAuth.decryptWithKey(vault.mnemonicEncrypted, vaultKey);
+    } on StateError {
+      return null;
     } finally {
       _pinAuth.clearMasterKey();
     }
@@ -442,10 +455,17 @@ class WalletBiz {
   /// from *any* tier). Gates actions bound to the active session — changing
   /// the PIN, revealing the seed — so entering another tier's valid PIN is
   /// rejected up front instead of failing later with a misleading error.
-  /// Returns `false` while locked.
+  /// Returns `false` while locked or locked out (triggering full session lock).
   Future<bool> verifySessionPin(String pin) async {
-    if (_depth == null) return false;
-    return await _pinAuth.matchCredential(pin) == _depth;
+    final d = _depth;
+    if (d == null) return false;
+    try {
+      return await _verifyTierPin(pin, d);
+    } on StateError {
+      return false;
+    } finally {
+      _pinAuth.clearMasterKey();
+    }
   }
 
   /// Change the PIN of the current session's tier, re-encrypting every vault
@@ -455,17 +475,33 @@ class WalletBiz {
   /// the **lowest** depth, so reusing another tier's PIN would make that tier
   /// permanently unreachable — and would silently disable a `wipe` stand-in,
   /// whose whole purpose is to fire on its own PIN.
+  ///
+  /// In a stand-in session (`depth > 0`), a collision with another tier must
+  /// never reveal that another wallet exists (I14) and consumes a failure
+  /// attempt so it cannot act as a zero-cost PIN oracle (I7).
   Future<bool> updatePin(String oldPin, String newPin) async {
     if (!isUnlocked) return false;
     final d = _depth!;
-    final matched = await _pinAuth.matchCredential(oldPin);
-    if (matched != d) {
-      _pinAuth.clearMasterKey();
-      return false;
-    }
-    final oldKey = _pinAuth.lastMasterKey;
     try {
-      if (await _pinAuth.matchesAnyCredential(newPin)) {
+      final bool ok;
+      try {
+        ok = await _verifyTierPin(oldPin, d, keepMasterKey: true);
+      } on StateError {
+        return false;
+      }
+      if (!ok) return false;
+
+      final oldKey = _pinAuth.lastMasterKey;
+      if (newPin == oldPin || await _pinAuth.matchesAnyCredential(newPin)) {
+        if (d > 0 && newPin != oldPin) {
+          await _pinAuth.incrementPinAttempts();
+          if (await _pinAuth.isLocked()) {
+            _lockOnLockout();
+          }
+          throw StateError(
+            'Unable to update PIN. Please choose a different PIN.',
+          );
+        }
         throw StateError('The new PIN is already in use by another wallet.');
       }
 
@@ -525,10 +561,11 @@ class WalletBiz {
   /// Create (or re-create) the stand-in for the **current session** — one
   /// tier deeper (`depth + 1`).
   ///
-  /// [mainPin] re-authenticates the current session's PIN; [pin] is the new
-  /// stand-in PIN, which must be globally unique (different from every other
-  /// tier's PIN). Creates the child credential plus one child vault and stores
-  /// [mode]. Reachable from any session, so stand-ins nest.
+  /// [mainPin] re-authenticates the current session's PIN **first** (I7) so
+  /// candidate stand-in PINs cannot be probed without authentication; [pin] is
+  /// the new stand-in PIN, which must be globally unique. Creates the child
+  /// credential plus one child vault and stores [mode]. Reachable from any
+  /// session, so stand-ins nest.
   Future<void> configureStandIn(
     String mnemonic, {
     required String pin,
@@ -538,110 +575,146 @@ class WalletBiz {
     int enigmaLanguage = 0,
   }) async {
     _assertUnlocked();
+    final currentDepth = _depth!;
     final child = _childDepth;
-    if (child > maxDepth) {
-      throw StateError('Maximum stand-in depth reached ($maxDepth).');
-    }
-    if (await _pinAuth.matchesAnyCredential(pin) || pin == mainPin) {
-      throw StateError('The stand-in PIN must differ from your main PIN.');
-    }
-    final matched = await _pinAuth.matchCredential(mainPin);
-    if (matched != _depth) throw StateError('Incorrect PIN');
-    if (await _repo.getCredential(child) != null) {
-      throw StateError('Stand-in wallet already configured.');
-    }
-
-    final childKey = await _pinAuth.deriveKey(pin);
-    final fingerprint = _mnemonicService.fingerprintMnemonic(mnemonic);
-    final derived = await _accountService.deriveDefaultAccounts(
-      mnemonic,
-      '',
-      _mnemonicService.mnemonicToSeedHex(mnemonic, ''),
-    );
-    final vault = Vault(
-      id: _repo.newVaultId(),
-      label: '',
-      depth: child,
-      mnemonicEncrypted: _pinAuth.encryptWithKey(mnemonic, childKey),
-      accounts: derived.copyWith(mnemonicFingerprint: fingerprint),
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-      source: source,
-      enigmaLanguage: enigmaLanguage,
-    );
-
-    // Write the vault first, then its credential, then the mode. A crash
-    // between the first two writes would otherwise leave an *orphan
-    // credential* (a PIN with no wallet → "data corrupted" on unlock), so on
-    // a credential-write failure we roll the freshly written vault back.
-    await _repo.saveVault(vault);
     try {
-      await _repo.setCredential(
-        WalletCredential(
-          depth: child,
-          verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(childKey)),
-        ),
+      // Authenticate the current session PIN before checking PIN collisions or
+      // tier depth, preventing zero-cost PIN oracles and depth tells (I7/I14).
+      final ok = await _verifyTierPin(mainPin, currentDepth);
+      if (!ok) throw StateError('Incorrect PIN');
+
+      if (pin == mainPin) {
+        throw StateError('The stand-in PIN must differ from your main PIN.');
+      }
+      if (await _pinAuth.matchesAnyCredential(pin)) {
+        if (currentDepth > 0) {
+          await _pinAuth.incrementPinAttempts();
+          if (await _pinAuth.isLocked()) {
+            _lockOnLockout();
+          }
+          throw StateError('Unable to configure stand-in wallet.');
+        }
+        throw StateError('The stand-in PIN must differ from your main PIN.');
+      }
+      if (child > maxDepth) {
+        // Anti-coercion (I14): never expose nesting depth or max-depth limits.
+        throw StateError('Unable to configure stand-in wallet.');
+      }
+      if (await _repo.getCredential(child) != null) {
+        throw StateError('Stand-in wallet already configured.');
+      }
+
+      final childKey = await _pinAuth.deriveKey(pin);
+      final fingerprint = _mnemonicService.fingerprintMnemonic(mnemonic);
+      final derived = await _accountService.deriveDefaultAccounts(
+        mnemonic,
+        '',
+        _mnemonicService.mnemonicToSeedHex(mnemonic, ''),
       );
-    } catch (_) {
-      // Best effort — never leave a vault whose tier credential is missing.
+      final vault = Vault(
+        id: _repo.newVaultId(),
+        label: '',
+        depth: child,
+        mnemonicEncrypted: _pinAuth.encryptWithKey(mnemonic, childKey),
+        accounts: derived.copyWith(mnemonicFingerprint: fingerprint),
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+        source: source,
+        enigmaLanguage: enigmaLanguage,
+      );
+
+      // Write the vault first, then its credential, then the mode. A crash
+      // between the first two writes would otherwise leave an *orphan
+      // credential* (a PIN with no wallet → "data corrupted" on unlock), so on
+      // a credential-write failure we roll the freshly written vault back.
+      await _repo.saveVault(vault);
       try {
-        await _repo.deleteVault(vault.id);
-      } catch (_) {}
-      rethrow;
+        await _repo.setCredential(
+          WalletCredential(
+            depth: child,
+            verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(childKey)),
+          ),
+        );
+      } catch (_) {
+        // Best effort — never leave a vault whose tier credential is missing.
+        try {
+          await _repo.deleteVault(vault.id);
+        } catch (_) {}
+        rethrow;
+      }
+      // The mode belongs to the *child* tier's slot (this session's stand-in).
+      await _repo.setStandInMode(child, mode);
+    } finally {
+      _pinAuth.clearMasterKey();
     }
-    // The mode belongs to the *child* tier's slot (this session's stand-in).
-    await _repo.setStandInMode(child, mode);
   }
 
   /// Change the stand-in PIN of the current session's child tier (`depth+1`).
   ///
-  /// Requires the **current stand-in PIN**: it both authorises the change and
-  /// decrypts the child vaults for re-encryption. The new PIN must be globally
-  /// unique.
+  /// Requires the **current stand-in PIN** first (I7): it both authorises the
+  /// change and decrypts the child vaults for re-encryption. The new PIN must
+  /// be globally unique.
   Future<void> updateStandInPin({
     required String oldPin,
     required String newPin,
   }) async {
     _assertUnlocked();
+    final currentDepth = _depth!;
     final child = _childDepth;
     final cred = await _repo.getCredential(child);
     if (cred == null) throw StateError('No stand-in wallet configured.');
-    if (await _pinAuth.matchesAnyCredential(newPin)) {
-      throw StateError('The stand-in PIN must differ from your main PIN.');
-    }
-    final matched = await _pinAuth.matchCredential(oldPin);
-    if (matched != child) throw StateError('Incorrect PIN');
-    final oldChildKey = _pinAuth.lastMasterKey;
-    if (oldChildKey == null) throw StateError('Incorrect PIN');
-    final newChildKey = await _pinAuth.deriveKey(newPin);
+    try {
+      final ok = await _verifyTierPin(oldPin, child, keepMasterKey: true);
+      if (!ok) throw StateError('Incorrect PIN');
+      final oldChildKey = _pinAuth.lastMasterKey;
+      if (oldChildKey == null) throw StateError('Incorrect PIN');
 
-    final hidden = await _repo.listVaults(depth: child);
-    final originals = <String, Vault>{};
-    final rewritten = <Vault>[];
-    for (final v in hidden) {
-      final mnemonic = _pinAuth.decryptWithKey(v.mnemonicEncrypted, oldChildKey);
-      final encPass = v.passphraseEncrypted;
-      originals[v.id] = v;
-      rewritten.add(v.copyWith(
-        mnemonicEncrypted: _pinAuth.encryptWithKey(mnemonic, newChildKey),
-        // The passphrase ciphertext is bound to the same tier key, so it has
-        // to be re-encrypted too — otherwise the tier becomes undecryptable.
-        passphraseEncrypted: (encPass != null && encPass.isNotEmpty)
-            ? _pinAuth.encryptWithKey(
-                _pinAuth.decryptWithKey(encPass, oldChildKey),
-                newChildKey,
-              )
-            : null,
-      ));
-    }
+      if (newPin == oldPin || await _pinAuth.matchesAnyCredential(newPin)) {
+        if (currentDepth > 0 && newPin != oldPin) {
+          await _pinAuth.incrementPinAttempts();
+          if (await _pinAuth.isLocked()) {
+            _lockOnLockout();
+          }
+          throw StateError(
+            'Unable to update stand-in PIN. Please choose a different PIN.',
+          );
+        }
+        throw StateError('The stand-in PIN must differ from your main PIN.');
+      }
 
-    await _rekeyTier(rewritten, originals, () async {
-      await _repo.setCredential(
-        WalletCredential(
-          depth: child,
-          verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(newChildKey)),
-        ),
-      );
-    });
+      final newChildKey = await _pinAuth.deriveKey(newPin);
+
+      final hidden = await _repo.listVaults(depth: child);
+      final originals = <String, Vault>{};
+      final rewritten = <Vault>[];
+      for (final v in hidden) {
+        final mnemonic =
+            _pinAuth.decryptWithKey(v.mnemonicEncrypted, oldChildKey);
+        final encPass = v.passphraseEncrypted;
+        originals[v.id] = v;
+        rewritten.add(v.copyWith(
+          mnemonicEncrypted: _pinAuth.encryptWithKey(mnemonic, newChildKey),
+          // The passphrase ciphertext is bound to the same tier key, so it has
+          // to be re-encrypted too — otherwise the tier becomes undecryptable.
+          passphraseEncrypted: (encPass != null && encPass.isNotEmpty)
+              ? _pinAuth.encryptWithKey(
+                  _pinAuth.decryptWithKey(encPass, oldChildKey),
+                  newChildKey,
+                )
+              : null,
+        ));
+      }
+
+      await _rekeyTier(rewritten, originals, () async {
+        await _repo.setCredential(
+          WalletCredential(
+            depth: child,
+            verifier: _pinAuth.sealVerifier(_pinAuth.verifyKey(newChildKey)),
+          ),
+        );
+      });
+    } finally {
+      _pinAuth.clearMasterKey();
+    }
   }
 
   /// Change the stand-in behaviour mode (hide / wipe). No crypto involved —
@@ -651,12 +724,16 @@ class WalletBiz {
     required StandInMode mode,
   }) async {
     _assertUnlocked();
-    final matched = await _pinAuth.matchCredential(pin);
-    if (matched != _depth) throw StateError('Incorrect PIN');
-    if (await _repo.getCredential(_childDepth) == null) {
-      throw StateError('No stand-in wallet configured.');
+    try {
+      final ok = await _verifyTierPin(pin, _depth!);
+      if (!ok) throw StateError('Incorrect PIN');
+      if (await _repo.getCredential(_childDepth) == null) {
+        throw StateError('No stand-in wallet configured.');
+      }
+      await _repo.setStandInMode(_childDepth, mode);
+    } finally {
+      _pinAuth.clearMasterKey();
     }
-    await _repo.setStandInMode(_childDepth, mode);
   }
 
   /// Remove the current session's stand-in (child vaults + child credential,
@@ -664,12 +741,16 @@ class WalletBiz {
   /// never touches shallower tiers.
   Future<void> removeStandIn({required String pin}) async {
     _assertUnlocked();
-    final matched = await _pinAuth.matchCredential(pin);
-    if (matched != _depth) throw StateError('Incorrect PIN');
+    try {
+      final ok = await _verifyTierPin(pin, _depth!);
+      if (!ok) throw StateError('Incorrect PIN');
 
-    await _clearDepthsFrom(_childDepth);
-    // Reset the child tier's own mode slot (its stand-in is gone).
-    await _repo.setStandInMode(_childDepth, StandInMode.hide);
+      await _clearDepthsFrom(_childDepth);
+      // Reset the child tier's own mode slot (its stand-in is gone).
+      await _repo.setStandInMode(_childDepth, StandInMode.hide);
+    } finally {
+      _pinAuth.clearMasterKey();
+    }
   }
 
   // ── Account management (active vault) ──────────────────────────────
@@ -929,11 +1010,94 @@ class WalletBiz {
     }
   }
 
-  Future<void> _requireSessionPin(String pin) async {
+  /// Lock the active session immediately when PIN lockout is reached, clearing
+  /// Dart secrets, Rust `ChainHost` session/reviews, and notifying the app
+  /// assembly (`onActiveVaultChanged`) so BLE / SignConfirmation state clears
+  /// too (I3 / I5 / I7).
+  void _lockOnLockout() {
+    if (!isUnlocked) {
+      _pinAuth.clearMasterKey();
+      _chainHost?.lock();
+      return;
+    }
+    _clearSession();
+    onActiveVaultChanged?.call();
+  }
+
+  /// Verify [pin] against [expectedDepth] while enforcing the global lockout
+  /// budget (I7) and preventing another tier's PIN from resetting attempts or
+  /// leaking its master key into Dart heap (I5).
+  Future<bool> _verifyTierPin(
+    String pin,
+    int expectedDepth, {
+    bool keepMasterKey = false,
+  }) async {
+    if (await _pinAuth.isLocked()) {
+      _lockOnLockout();
+      throw StateError(
+        'Wallet is locked after $maxPinAttempts failed attempts. '
+        'Reset the wallet and import your mnemonic to recover.',
+      );
+    }
+
+    final prevAttempts = _pinAuth.pinAttempts;
     final matched = await _pinAuth.matchCredential(pin);
-    if (matched == null) throw StateError('Incorrect PIN');
-    if (matched != _depth) {
+    if (matched != expectedDepth) {
+      _pinAuth.clearMasterKey();
+      // If another tier matched, matchCredential reset the attempt counter;
+      // restore and charge this mismatch against the shared failure budget.
+      if (matched != null) {
+        final needed = (prevAttempts + 1) - _pinAuth.pinAttempts;
+        for (var i = 0; i < needed; i++) {
+          await _pinAuth.incrementPinAttempts();
+        }
+      }
+      if (await _pinAuth.isLocked()) {
+        _lockOnLockout();
+      }
+      return false;
+    }
+    if (!keepMasterKey) {
+      _pinAuth.clearMasterKey();
+    }
+    return true;
+  }
+
+  Future<void> _requireSessionPin(
+    String pin, {
+    bool keepMasterKey = false,
+  }) async {
+    final d = _depth;
+    if (d == null) throw StateError('Incorrect PIN');
+    if (await _pinAuth.isLocked()) {
+      _lockOnLockout();
+      throw StateError(
+        'Wallet is locked after $maxPinAttempts failed attempts. '
+        'Reset the wallet and import your mnemonic to recover.',
+      );
+    }
+    final prevAttempts = _pinAuth.pinAttempts;
+    final matched = await _pinAuth.matchCredential(pin);
+    if (matched == null) {
+      _pinAuth.clearMasterKey();
+      if (await _pinAuth.isLocked()) {
+        _lockOnLockout();
+      }
+      throw StateError('Incorrect PIN');
+    }
+    if (matched != d) {
+      _pinAuth.clearMasterKey();
+      final needed = (prevAttempts + 1) - _pinAuth.pinAttempts;
+      for (var i = 0; i < needed; i++) {
+        await _pinAuth.incrementPinAttempts();
+      }
+      if (await _pinAuth.isLocked()) {
+        _lockOnLockout();
+      }
       throw StateError('PIN does not match the current wallet.');
+    }
+    if (!keepMasterKey) {
+      _pinAuth.clearMasterKey();
     }
   }
 

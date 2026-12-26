@@ -20,6 +20,9 @@ class SecureStorage implements Storage {
   /// automatically by the plugin.
   static final FlutterSecureStorage _defaultStorage = FlutterSecureStorage(
     aOptions: AndroidOptions(migrateWithBackup: true),
+    iOptions: IOSOptions(
+      accessibility: KeychainAccessibility.unlocked_this_device,
+    ),
   );
 
   final FlutterSecureStorage _storage;

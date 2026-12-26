@@ -165,7 +165,7 @@ class _EnigmaMnemonicScreenState extends State<EnigmaMnemonicScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final c = isDark ? ColorTokens.dark : ColorTokens.light;
     try {
-      context.go(
+      context.push(
         '/set-pin',
         extra: {
           'mnemonic': _englishWords.join(' '),

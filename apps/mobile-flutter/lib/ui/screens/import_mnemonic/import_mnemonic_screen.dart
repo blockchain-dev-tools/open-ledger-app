@@ -224,7 +224,7 @@ class _ImportMnemonicScreenState extends State<ImportMnemonicScreen> {
     final mnemonic = words.join(' ');
     if (!widget.mnemonicService!.validateMnemonic(mnemonic)) return;
 
-    context.go(
+    context.push(
       '/set-pin',
       extra: {
         'mnemonic': mnemonic,

@@ -5,8 +5,9 @@ import '../../../theme/color_tokens.dart';
 import '../../../widgets/common/neo_card.dart';
 import '../../../widgets/common/neo_code_block.dart';
 
-/// The BIP-39 seed hex card: a titled, selectable hex string plus a note that
-/// it was derived from the English mnemonic.
+/// The BIP-39 seed hex card: a titled, non-selectable hex string plus a note
+/// that it was derived from the English mnemonic (contract I13: seeds must not
+/// be selectable or copyable to the system clipboard).
 ///
 /// Stateless — the parent decides whether to render it at all.
 class SeedHexCard extends StatelessWidget {
@@ -19,7 +20,7 @@ class SeedHexCard extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final c = isDark ? ColorTokens.dark : ColorTokens.light;
 
-    final hex = SelectableText(
+    final hex = Text(
       seedHex,
       style: TextStyle(
         color: c.text.withAlpha(140),

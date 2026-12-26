@@ -447,5 +447,95 @@ void main() {
 
       expect(pinBiz.lastMasterKey, isNull);
     });
+
+    test('throws immediately when locked out without running PBKDF2', () async {
+      await repo.setCredential(
+        WalletCredential(depth: 0, verifier: crypto.verifierFor('123456')),
+      );
+      // Pre-populate a cached key to confirm lockout clears it.
+      await pinBiz.matchCredential('123456');
+      expect(pinBiz.lastMasterKey, 'k:123456');
+      crypto.pbkdf2Calls.clear();
+
+      // Simulate persisted lockout on a fresh PinBiz or via attempts.
+      for (var i = 0; i < PinBiz.maxPinAttempts; i++) {
+        await pinBiz.incrementPinAttempts();
+      }
+      expect(await pinBiz.isLocked(), isTrue);
+
+      await expectLater(
+        pinBiz.matchCredential('123456'),
+        throwsA(isA<StateError>()),
+      );
+      expect(crypto.pbkdf2Calls, isEmpty);
+      expect(pinBiz.lastMasterKey, isNull);
+    });
+
+    test(
+        'expectedDepth rejects another tier PIN, increments attempts, and does not cache master key',
+        () async {
+      await repo.setCredential(
+        WalletCredential(depth: 0, verifier: crypto.verifierFor('111111')),
+      );
+      await repo.setCredential(
+        WalletCredential(depth: 1, verifier: crypto.verifierFor('222222')),
+      );
+      await repo.setPinAttempts(3);
+
+      final result = await pinBiz.matchCredential('222222', expectedDepth: 0);
+
+      expect(result, isNull);
+      expect(pinBiz.lastMasterKey, isNull);
+      expect(pinBiz.pinAttempts, 4);
+      expect(await repo.getPinAttempts(), 4);
+    });
+
+    test('expectedDepth accepts matching tier, caches key, and resets attempts',
+        () async {
+      await repo.setCredential(
+        WalletCredential(depth: 0, verifier: crypto.verifierFor('111111')),
+      );
+      await repo.setCredential(
+        WalletCredential(depth: 1, verifier: crypto.verifierFor('222222')),
+      );
+      await repo.setPinAttempts(3);
+
+      final result = await pinBiz.matchCredential('222222', expectedDepth: 1);
+
+      expect(result, 1);
+      expect(pinBiz.lastMasterKey, 'k:222222');
+      expect(pinBiz.pinAttempts, 0);
+    });
+  });
+
+  group('matchesAnyCredential', () {
+    test('throws immediately when locked out without running PBKDF2', () async {
+      await repo.setCredential(
+        WalletCredential(depth: 0, verifier: crypto.verifierFor('123456')),
+      );
+      await repo.setPinAttempts(PinBiz.maxPinAttempts);
+
+      await expectLater(
+        pinBiz.matchesAnyCredential('123456'),
+        throwsA(isA<StateError>()),
+      );
+      expect(crypto.pbkdf2Calls, isEmpty);
+    });
+
+    test('probes all slots in constant work without mutating attempts or key',
+        () async {
+      await repo.setCredential(
+        WalletCredential(depth: 0, verifier: crypto.verifierFor('111111')),
+      );
+      await repo.setPinAttempts(2);
+
+      final matched = await pinBiz.matchesAnyCredential('111111');
+
+      expect(matched, isTrue);
+      expect(crypto.pbkdf2Calls.length, 1);
+      expect(crypto.sealAttempts.length, maxDepth + 1);
+      expect(pinBiz.pinAttempts, 2);
+      expect(pinBiz.lastMasterKey, isNull);
+    });
   });
 }

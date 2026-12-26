@@ -49,6 +49,7 @@ class _PinGateState extends State<PinGate> {
 
   final List<int> _pin = [];
   bool _shaking = false;
+  bool _verifying = false;
 
   /// The global persisted failed-attempt counter, shared with the unlock
   /// gate — displayed as-is, never a screen-local count (T-003). Re-read
@@ -87,7 +88,7 @@ class _PinGateState extends State<PinGate> {
   }
 
   void _onDigitTap(int digit) {
-    if (_lockedOut || _unlocked != null) return;
+    if (_lockedOut || _unlocked != null || _verifying) return;
     if (_pin.length >= _maxPinLength) return;
 
     setState(() => _pin.add(digit));
@@ -97,12 +98,14 @@ class _PinGateState extends State<PinGate> {
   }
 
   void _onBackspaceTap() {
-    if (_lockedOut || _unlocked != null) return;
+    if (_lockedOut || _unlocked != null || _verifying) return;
     if (_pin.isEmpty) return;
     setState(() => _pin.removeLast());
   }
 
   Future<void> _verifyPin() async {
+    if (_verifying || _lockedOut) return;
+    _verifying = true;
     final entered = _pin.join();
 
     // `verifySessionPin` throws on a locked wallet — treat any throw as a
@@ -117,20 +120,26 @@ class _PinGateState extends State<PinGate> {
       view = null;
     }
 
-    if (!mounted) return;
+    if (!mounted) {
+      _verifying = false;
+      return;
+    }
 
     if (view != null) {
+      _verifying = false;
       setState(() => _unlocked = view);
       return;
     }
 
+    _verifying = false;
     setState(() {
       _attempts = widget.exportService.pinAttempts;
       _shaking = true;
     });
 
-    // The failure that exhausted the counter locks the whole wallet — leave
-    // this route for the reset exit instead of sitting on a dead pad.
+    // The failure that exhausted the counter locks the whole wallet (via
+    // WalletBiz._lockOnLockout) — leave this route for the reset exit instead
+    // of sitting on a dead pad.
     if (_lockedOut) _reportLockout();
 
     Future.delayed(const Duration(milliseconds: 400), () {

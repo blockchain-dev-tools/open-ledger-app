@@ -661,4 +661,88 @@ void main() {
       expect(discarded, [91, 92]);
     });
   });
+
+  group('explicit UI timeout (P1 #18)', () {
+    test(
+        'timeoutSign answers SW_TIMEOUT (0x6400), discards review, records history, and resolves',
+        () async {
+      final discarded = <int>[];
+      int? sentSw;
+      var resolvedCalls = 0;
+      sc.onDiscardChainReview = discarded.add;
+      sc.sendTerminalStatus = (sw) async => sentSw = sw;
+      sc.onRequestResolved = () => resolvedCalls++;
+
+      await sc.interceptChainReview(
+        reviewId: 55,
+        chain: 'eth_tx',
+        derivationPath: "m/44'/60'/0'/0/0",
+        signingAddress: '0xabc123',
+        payloadHex: 'f86c',
+      );
+
+      await sc.timeoutSign();
+
+      expect(sentSw, Sw.executionError);
+      expect(discarded, [55]);
+      expect(sc.pendingRequest, isNull);
+      expect(resolvedCalls, 1);
+      expect(sc.history, hasLength(1));
+      expect(sc.history.single.isApproved, isFalse);
+      expect(sc.history.single.statusWord, Sw.executionError);
+    });
+
+    test('timeoutSign is a no-op when nothing is pending or already resolved',
+        () async {
+      int? sentSw;
+      var resolvedCalls = 0;
+      sc.sendTerminalStatus = (sw) async => sentSw = sw;
+      sc.onRequestResolved = () => resolvedCalls++;
+
+      await sc.timeoutSign();
+      expect(sentSw, isNull);
+      expect(resolvedCalls, 0);
+
+      await _parkSign(sc);
+      await sc.reject(() async => Uint8List.fromList([0x69, 0x85]));
+      resolvedCalls = 0;
+
+      await sc.timeoutSign();
+      expect(sentSw, isNull);
+      expect(resolvedCalls, 0);
+    });
+
+    test(
+        'timeoutAddress answers SW_TIMEOUT (0x6400), discards review, clears pending, and resolves',
+        () async {
+      final discarded = <int>[];
+      int? sentSw;
+      var resolvedCalls = 0;
+      sc.onDiscardChainReview = discarded.add;
+      sc.sendTerminalStatus = (sw) async => sentSw = sw;
+      sc.onAddressRequestResolved = () => resolvedCalls++;
+
+      await _parkAddress(sc, reviewId: 66);
+
+      await sc.timeoutAddress();
+
+      expect(sentSw, Sw.executionError);
+      expect(discarded, [66]);
+      expect(sc.pendingAddressRequest, isNull);
+      expect(resolvedCalls, 1);
+      expect(sc.history, isEmpty);
+    });
+
+    test('timeoutAddress is a no-op when nothing is pending', () async {
+      int? sentSw;
+      var resolvedCalls = 0;
+      sc.sendTerminalStatus = (sw) async => sentSw = sw;
+      sc.onAddressRequestResolved = () => resolvedCalls++;
+
+      await sc.timeoutAddress();
+
+      expect(sentSw, isNull);
+      expect(resolvedCalls, 0);
+    });
+  });
 }

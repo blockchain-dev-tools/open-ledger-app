@@ -38,6 +38,7 @@ class SeedQrScreen extends StatefulWidget {
     super.key,
     this.exportService,
     this.screenSecurity,
+    this.onLockWallet,
     this.previewMnemonic,
     this.previewFingerprint,
     this.hasPassphrase = false,
@@ -50,6 +51,10 @@ class SeedQrScreen extends StatefulWidget {
   /// Screenshot / recents-thumbnail block held while this screen is mounted
   /// (ADR-011 §6).
   final IScreenSecurity? screenSecurity;
+
+  /// Optional extra lock hook invoked on PIN lockout before navigating to
+  /// `/unlock` (in addition to `WalletBiz` auto-locking on the 5th failure).
+  final VoidCallback? onLockWallet;
 
   /// Preview-only phrase, rendered verbatim when [exportService] is null.
   final String? previewMnemonic;
@@ -107,9 +112,10 @@ class _SeedQrScreenState extends State<SeedQrScreen> {
                     PinGate(
                       exportService: exportService,
                       keyPrefix: 'export-seed-pin',
-                      // Locked out: leave this pushed route for the unlock
-                      // screen's lockout view — the only reset exit (T-003).
+                      // Locked out: ensure full wallet lock runs before leaving
+                      // for the unlock screen's lockout view (I3 / I5 / I7).
                       onLockedOut: () {
+                        widget.onLockWallet?.call();
                         if (mounted) context.go('/unlock');
                       },
                       onUnlocked: (pin) async {

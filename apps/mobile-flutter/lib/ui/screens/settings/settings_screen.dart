@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -491,21 +493,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
               : l10n.standInNotSetUp,
           onTap: _openStandIn,
         ),
-        // Launcher disguise (ADR-012): device-level icon/label swap.
-        // Present in every session with identical behaviour (I14) —
-        // it only changes what the desktop shows.
-        SettingsRow(
-          c: c,
-          icon: Icons.theater_comedy_outlined,
-          title: l10n.disguiseTitle,
-          value: _disguiseName(l10n, _launcherDisguise),
-          onTap: _showDisguisePicker,
-        ),
+        // Launcher disguise (ADR-012): Android-only desktop icon/label swap.
+        // Hidden on iOS/Web where the platform cannot rename the app icon
+        // silently, avoiding a misleading setting that persists without effect.
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          SettingsRow(
+            c: c,
+            icon: Icons.theater_comedy_outlined,
+            title: l10n.disguiseTitle,
+            value: _disguiseName(l10n, _launcherDisguise),
+            onTap: _showDisguisePicker,
+          ),
         SettingsRow(
           c: c,
           icon: Icons.lock_outline,
           title: l10n.changePin,
-          onTap: () => context.go('/set-pin'),
+          onTap: () => context.push('/set-pin'),
         ),
         SettingsRow(
           c: c,

@@ -65,7 +65,11 @@ class _EntropyScreenState extends State<EntropyScreen> {
       }
 
       if (!mounted) return;
-      context.go('/generate-mnemonic', extra: mnemonic);
+      setState(() {
+        _isGenerating = false;
+        _tapCount = 0;
+      });
+      context.push('/generate-mnemonic', extra: mnemonic);
     } catch (e) {
       if (!mounted) return;
       setState(() {
