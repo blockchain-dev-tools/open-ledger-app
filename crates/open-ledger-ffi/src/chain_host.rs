@@ -282,7 +282,7 @@ impl KeyService for HostKeyService {
                     recovery_id: Some(signature[0]),
                 })
             }
-            SignScheme::SchnorrTaprootKeyPath { hash_type } => {
+            SignScheme::SchnorrTaprootKeyPath { hash_type: _ } => {
                 if operation.curve != Curve::Secp256k1 {
                     return Err(HostError::Denied(
                         "taproot signing requires secp256k1/BIP-32".into(),
@@ -297,14 +297,11 @@ impl KeyService for HostKeyService {
                     open_ledger_biz::hdkey::derive_secp256k1_extended(&seed, &path)
                         .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 let private_key = zeroize::Zeroizing::new(private_key);
-                // BIP-341：hash_type 非默认值时必须把 1 字节 hash_type 拼在 sighash 后面。
-                let mut message = operation.input.clone();
-                if hash_type != 0 {
-                    message.push(hash_type);
-                }
+                // BIP-341：hash_type 已提交在 32B TapSighash 内，绝不能追加到待签消息尾；
+                // 仅在 64B Schnorr 签名末尾由链模块追加 hash_type。
                 let bytes = open_ledger_crypto::secp256k1::schnorr_sign_taproot(
                     private_key.as_slice(),
-                    &message,
+                    &operation.input,
                 )
                 .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 Ok(Signature {
@@ -1156,10 +1153,10 @@ pub unsafe extern "C" fn chain_host_resolve(
         Ok(session) => session,
         Err(error) => return FfiResult::err(2, error).into_ptr(),
     };
-    let decision = if approved != 0 {
-        ReviewDecision::Approve
-    } else {
-        ReviewDecision::Reject
+    let decision = match approved {
+        0 => ReviewDecision::Reject,
+        2 => ReviewDecision::Timeout,
+        _ => ReviewDecision::Approve,
     };
     match host.runtime.resolve_review(session, review_id, decision) {
         Ok(reply) => match host.complete(reply) {
@@ -1387,6 +1384,20 @@ pub unsafe extern "C" fn chain_host_submit_ur(
     let Some(request_id) = request.request_id else {
         return FfiResult::err(1, "missing request-id".into()).into_ptr();
     };
+    if let Some(expected_xfp) = request.xfp {
+        let seed = match host.keys.seed() {
+            Ok(seed) => seed,
+            Err(error) => return FfiResult::err(3, error.to_string()).into_ptr(),
+        };
+        let actual_xfp = match open_ledger_ur::master_fingerprint(&seed) {
+            Ok(fp) => fp,
+            Err(error) => return FfiResult::err(3, error.to_string()).into_ptr(),
+        };
+        if actual_xfp != expected_xfp {
+            return FfiResult::err(6, "request master fingerprint does not match active wallet".into())
+                .into_ptr();
+        }
+    }
     if host.seen_ur_request_ids.contains(&request_id) {
         return FfiResult::err(5, "duplicate request-id".into()).into_ptr();
     }
@@ -3072,6 +3083,32 @@ mod tests {
         );
         let (_, msg) = submit_ur(host, &cbor_bad_addr).unwrap_err();
         assert!(msg.contains("does not match"), "{msg}");
+        assert_eq!(unsafe { (*host).runtime.pending_reviews() }, 0);
+
+        // 4b. I15：keypath source-fingerprint (xfp) 不匹配 → 直接拒绝（error_code == 6）。
+        let cbor_bad_xfp = {
+            let mut out = vec![0xa4]; // map(4): 1, 2, 3, 5
+            out.push(0x01);
+            out.extend_from_slice(&[0xd8, 37]);
+            cbor_bytes(&mut out, &[0x33u8; 16]);
+            out.push(0x02);
+            cbor_bytes(&mut out, b"wrong xfp");
+            out.push(0x03);
+            out.push(3);
+            out.push(0x05);
+            out.extend_from_slice(&[0xd9, 0x01, 0x30]); // tag 304
+            out.push(0xa2); // map(2): 1=components, 2=source-fingerprint
+            out.push(0x01);
+            out.extend_from_slice(&[
+                0x8a, 0x18, 44, 0xf5, 0x18, 60, 0xf5, 0x00, 0xf5, 0x00, 0xf4, 0x00, 0xf4,
+            ]);
+            out.push(0x02);
+            cbor_bytes(&mut out, &[0xde, 0xad, 0xbe, 0xef]);
+            out
+        };
+        let (code, msg) = submit_ur(host, &cbor_bad_xfp).unwrap_err();
+        assert_eq!(code, 6, "{msg}");
+        assert!(msg.contains("master fingerprint"), "{msg}");
         assert_eq!(unsafe { (*host).runtime.pending_reviews() }, 0);
 
         // 5. 超时清空去重表（chain_host_clear_ur_dedup）→ 同一 request-id 可重新受理。

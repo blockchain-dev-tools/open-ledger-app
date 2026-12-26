@@ -252,11 +252,22 @@ impl ChainApp for WasmChainApp {
             .as_mut()
             .ok_or_else(|| AppError::InvalidEvent("wasm session not open".into()))?;
         let encoded = wire::encode(&event);
-        let out_bytes =
-            Self::invoke_wire_raw(live, &self.budget, self.fuel_per_call, &encoded, |e| {
-                &e.step
-            })
-            .map_err(map_wasm_error_to_app)?;
+        let out_bytes = match Self::invoke_wire_raw(
+            live,
+            &self.budget,
+            self.fuel_per_call,
+            &encoded,
+            |e| &e.step,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // Guest trap（如 OutOfFuel / panic）不会跑 Rust Drop，线性内存中的
+                // RefCell 借用与临时分配已永久污染；立刻释放该实例防止后续调用持续
+                // BorrowMutError 死锁。
+                self.live = None;
+                return Err(map_wasm_error_to_app(err));
+            }
+        };
         wire::decode::<Result<Effect, AppError>>(&out_bytes)
             .map_err(|e| AppError::BadRequest(e.to_string()))?
     }

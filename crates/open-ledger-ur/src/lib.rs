@@ -12,8 +12,8 @@ pub mod ur;
 
 pub use account::{
     account_address, build_crypto_account, build_crypto_account_code, build_crypto_accounts,
-    build_multi_accounts, CryptoAccountCode, MAX_ACCOUNTS_PER_CODE, MULTI_ACCOUNTS_ETH_COUNT,
-    MULTI_ACCOUNTS_TYPE,
+    build_multi_accounts, master_fingerprint, CryptoAccountCode, MAX_ACCOUNTS_PER_CODE,
+    MULTI_ACCOUNTS_ETH_COUNT, MULTI_ACCOUNTS_TYPE,
 };
 pub use eth::{
     encode_eth_signature, EthSignRequest, EthSignatureOut, ETH_SIGN_REQUEST_TYPE,

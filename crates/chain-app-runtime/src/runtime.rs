@@ -45,11 +45,12 @@ pub enum RuntimeError {
     Finished,
 }
 
-/// 宿主 UI 只能回传「批准/拒绝」，不能回传签名参数。
+/// 宿主 UI 只能回传「批准/拒绝/超时」，不能回传签名参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
     Approve,
     Reject,
+    Timeout,
 }
 
 /// Runtime 对宿主的输出。审批请求带上了宿主分配的 `review_id`。
@@ -312,6 +313,7 @@ impl Runtime {
         }
         let outcome = match decision {
             ReviewDecision::Reject => ReviewOutcome::Rejected,
+            ReviewDecision::Timeout => ReviewOutcome::TimedOut,
             ReviewDecision::Approve => self.execute_approved(&approval, &granted),
         };
         self.pump(session_id, Event::ReviewResult { review_id, outcome })

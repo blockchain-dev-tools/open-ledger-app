@@ -408,9 +408,14 @@ impl Tx {
     }
 
     /// 交易 ID（内部字节序），用于校验 `non_witness_utxo`。
+    /// Bitcoin txid 仅剥离 witness 数据，必须保留每个输入自身的 `script_sig`。
     pub fn txid(&self, crypto: &dyn HostCrypto) -> [u8; 32] {
-        let empty = vec![Vec::new(); self.inputs.len()];
-        crypto.sha256d(&self.serialize_with(&empty))
+        let script_sigs: Vec<Vec<u8>> = self
+            .inputs
+            .iter()
+            .map(|input| input.script_sig.clone())
+            .collect();
+        crypto.sha256d(&self.serialize_with(&script_sigs))
     }
 
     /// 序列化（不含 witness）；`script_sigs` 替换输入的 scriptSig。
@@ -844,5 +849,33 @@ mod tests {
         )
         .unwrap();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn txid_preserves_input_script_sig_and_strips_witness() {
+        let script_sig = vec![0x47, 0x30, 0x44, 0x02, 0x20, 0xAA, 0xBB];
+        let tx = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: [0x12; 32],
+                    vout: 0,
+                },
+                script_sig: script_sig.clone(),
+                sequence: 0xFFFF_FFFE,
+            }],
+            outputs: vec![TxOut {
+                value: 150_000,
+                script_pubkey: vec![0x76, 0xA9, 0x14, 0x11, 0x88, 0xAC],
+            }],
+            lock_time: 0,
+        };
+        let raw_non_witness = tx.serialize_with(&[script_sig]);
+        let empty_script_raw = tx.serialize_with(&[Vec::new()]);
+        assert_ne!(raw_non_witness, empty_script_raw);
+
+        let parsed = Tx::parse(&raw_non_witness).unwrap();
+        assert_eq!(parsed.txid(&crypto()), crypto().sha256d(&raw_non_witness));
+        assert_ne!(parsed.txid(&crypto()), crypto().sha256d(&empty_script_raw));
     }
 }

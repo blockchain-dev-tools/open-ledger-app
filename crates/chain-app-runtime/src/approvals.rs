@@ -146,11 +146,56 @@ impl ApprovalCoordinator {
         Ok(())
     }
 
-    /// 锁定、切金库、切 App、停用模块时调用：旧 epoch 的全部待批准请求作废。
+    /// 锁定、切金库、切 App、停用模块时调用：旧 epoch 的全部待批准请求作废并清理旧条目，
+    /// 避免锁定或切换会话后在内存中长期滞留已过期/已消费的审阅文档与参数（I5 / I14）。
     pub fn invalidate_all(&mut self) {
         self.epoch += 1;
-        for entry in self.entries.values_mut() {
-            entry.expired = true;
+        self.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chain_app_api::manifest::Wire;
+    use chain_app_api::review::{NetworkId, OperationKind, ParseStatus, ReviewDocument};
+    use chain_app_api::{Curve, DerivationScheme, ReviewAction};
+
+    fn sample_request() -> ReviewRequest {
+        ReviewRequest {
+            document: ReviewDocument {
+                operation: OperationKind::AddressConfirmation,
+                network: NetworkId {
+                    name: "Ethereum".into(),
+                    chain_id: Some(1),
+                },
+                account: None,
+                sections: Vec::new(),
+                risks: Vec::new(),
+                parse_status: ParseStatus::Complete,
+            },
+            action: ReviewAction::DisplayAddress {
+                derivation_scheme: DerivationScheme::Bip32Secp256k1,
+                curve: Curve::Secp256k1,
+                path: vec![0x8000_002C, 0x8000_003C, 0x8000_0000, 0, 0],
+            },
         }
+    }
+
+    #[test]
+    fn invalidate_all_clears_entries_and_bumps_epoch() {
+        let mut coord = ApprovalCoordinator::new(1, 4);
+        let id = coord
+            .freeze("mod.a", "1.0.0", "vault-1", Wire::LedgerApdu, sample_request())
+            .unwrap();
+        assert_eq!(coord.pending_count(), 1);
+        coord.invalidate_all();
+        assert_eq!(coord.epoch(), 2);
+        assert_eq!(coord.pending_count(), 0);
+        assert!(coord.entries.is_empty());
+        assert_eq!(
+            coord.consume(id, 1, "vault-1", "mod.a", "1.0.0"),
+            Err(ApprovalError::Unknown(id))
+        );
     }
 }

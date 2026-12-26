@@ -38,6 +38,8 @@ pub struct EthSignRequest {
     pub chain_id: Option<u32>,
     /// 规范化后的 BIP-32 路径，例如 `m/44'/60'/0'/0/0`。
     pub path: String,
+    /// 可选主密钥指纹（`crypto-keypath` key 2 / `source-fingerprint`），存在时必须与本机主指纹一致（I15）。
+    pub xfp: Option<[u8; 4]>,
     pub address: Option<[u8; 20]>,
     pub origin: Option<String>,
 }
@@ -56,11 +58,18 @@ pub struct EthSignatureOut {
 
 impl EthSignRequest {
     pub fn from_cbor(cbor: &[u8]) -> Result<Self> {
-        let value: Value = ciborium::de::from_reader(cbor)
+        let mut cursor = std::io::Cursor::new(cbor);
+        let value: Value = ciborium::de::from_reader(&mut cursor)
             .map_err(|e| ChainError::ParseError(format!("request CBOR: {e}")))?;
+        if cursor.position() as usize != cbor.len() {
+            return Err(ChainError::ParseError(
+                "trailing bytes after request CBOR".into(),
+            ));
+        }
         let map = value
             .as_map()
             .ok_or_else(|| ChainError::ParseError("request must be a map".into()))?;
+        reject_duplicate_int_keys(map, "request")?;
 
         let sign_data = field_bytes(map, 2, "sign-data")?.to_vec();
         if sign_data.is_empty() {
@@ -94,10 +103,12 @@ impl EthSignRequest {
         let keypath_map = keypath
             .as_map()
             .ok_or_else(|| ChainError::ParseError("keypath must be a map".into()))?;
+        reject_duplicate_int_keys(keypath_map, "keypath")?;
         let components = components_from_cbor(field(keypath_map, 1, "components")?)?;
         if components.is_empty() {
             return Err(ChainError::ParseError("derivation path is empty".into()));
         }
+        let xfp = parse_source_fingerprint(optional(keypath_map, 2))?;
 
         let address = match optional(map, 6) {
             Some(value) => {
@@ -164,6 +175,7 @@ impl EthSignRequest {
             data_type,
             chain_id,
             path: render_path(&components),
+            xfp,
             address,
             origin,
         })
@@ -202,8 +214,16 @@ impl EthSignRequest {
 
     /// 用 `seed` 在请求路径上签名。
     ///
-    /// 请求带地址时先比对，不一致直接拒绝（contract I15），绝不签名。
+    /// 请求带主指纹（`xfp`）或地址时先比对，不一致直接拒绝（contract I15），绝不签名。
     pub fn sign(&self, seed: &[u8]) -> Result<EthSignatureOut> {
+        if let Some(expected_xfp) = self.xfp {
+            let actual_xfp = crate::account::master_fingerprint(seed)?;
+            if actual_xfp != expected_xfp {
+                return Err(ChainError::AddressError(
+                    "request master fingerprint does not match the active wallet".into(),
+                ));
+            }
+        }
         let mut private_key = hdkey::derive_secp256k1_private_key(seed, &self.path)?;
         let result = (|| {
             let address = address_from_private_key(&private_key)?;
@@ -293,6 +313,51 @@ pub fn encode_eth_signature(
     Ok(out)
 }
 
+fn reject_duplicate_int_keys(map: &[(Value, Value)], context: &str) -> Result<()> {
+    let mut seen = Vec::with_capacity(map.len());
+    for (key, _) in map {
+        if let Ok(k) = as_i128(key) {
+            if seen.contains(&k) {
+                return Err(ChainError::ParseError(format!(
+                    "duplicate key {k} in {context}"
+                )));
+            }
+            seen.push(k);
+        }
+    }
+    Ok(())
+}
+
+/// 解析 `crypto-keypath`（tag 304）key 2（`source-fingerprint`）。
+///
+/// 兼容 BC-UR 规范的 32-bit 无符号整数（OKX / Keystone）与 4 字节串（MetaMask）。
+fn parse_source_fingerprint(value: Option<&Value>) -> Result<Option<[u8; 4]>> {
+    match value {
+        None => Ok(None),
+        Some(Value::Bytes(bytes)) => {
+            if bytes.len() != 4 {
+                return Err(ChainError::ParseError(format!(
+                    "source-fingerprint must be 4 bytes, got {}",
+                    bytes.len()
+                )));
+            }
+            let mut out = [0u8; 4];
+            out.copy_from_slice(bytes);
+            Ok(Some(out))
+        }
+        Some(Value::Integer(int)) => {
+            let n = i128::from(*int);
+            let raw = u32::try_from(n).map_err(|_| {
+                ChainError::ParseError(format!("source-fingerprint out of u32 range: {n}"))
+            })?;
+            Ok(Some(raw.to_be_bytes()))
+        }
+        Some(_) => Err(ChainError::ParseError(
+            "source-fingerprint must be a u32 integer or 4-byte string".into(),
+        )),
+    }
+}
+
 fn field<'a>(map: &'a [(Value, Value)], key: i128, name: &str) -> Result<&'a Value> {
     optional(map, key).ok_or_else(|| ChainError::ParseError(format!("missing {name} ({key})")))
 }
@@ -350,7 +415,8 @@ mod tests {
             304,
             Box::new(Value::Map(vec![
                 (int_value(1), path),
-                (int_value(2), Value::Bytes(vec![0x37, 0xb5, 0xee, 0xd4])),
+                // abandon..about 的真实主密钥指纹：0x73c5da0a。
+                (int_value(2), Value::Bytes(vec![0x73, 0xc5, 0xda, 0x0a])),
             ])),
         );
         let mut map = vec![
@@ -543,5 +609,57 @@ mod tests {
     #[test]
     fn signature_length_is_enforced() {
         assert!(encode_eth_signature(&[0u8; 16], &[0u8; 64], None).is_err());
+    }
+
+    #[test]
+    fn parses_integer_and_bytes_xfp_and_rejects_mismatch() {
+        let expected = derived_address();
+        let req = EthSignRequest::from_cbor(&request_cbor(Some(expected))).unwrap();
+        assert_eq!(req.xfp, Some([0x73, 0xc5, 0xda, 0x0a]));
+        assert!(req.sign(&test_seed()).is_ok());
+
+        // 整数形式的 source-fingerprint（OKX/BC-UR 规范）同样可解析且不匹配时拒绝签名。
+        let path = components_to_cbor(&parse_path("m/44'/60'/0'/0/0").unwrap());
+        let bad_keypath = Value::Tag(
+            304,
+            Box::new(Value::Map(vec![
+                (int_value(1), path),
+                (int_value(2), int_value(0x37b5eed4)),
+            ])),
+        );
+        let map = vec![
+            (int_value(2), Value::Bytes(vec![0x02, 0xf8, 0x6c])),
+            (int_value(3), int_value(DATA_TYPE_TRANSACTION as i128)),
+            (int_value(5), bad_keypath),
+        ];
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(map), &mut out).unwrap();
+        let bad_req = EthSignRequest::from_cbor(&out).unwrap();
+        assert_eq!(bad_req.xfp, Some([0x37, 0xb5, 0xee, 0xd4]));
+        assert!(matches!(
+            bad_req.sign(&test_seed()),
+            Err(ChainError::AddressError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_trailing_cbor_bytes_and_duplicate_keys() {
+        let mut with_tail = request_cbor(None);
+        with_tail.push(0x00);
+        assert!(EthSignRequest::from_cbor(&with_tail).is_err());
+
+        let path = components_to_cbor(&parse_path("m/44'/60'/0'/0/0").unwrap());
+        let dup_map = vec![
+            (int_value(2), Value::Bytes(vec![0x01])),
+            (int_value(2), Value::Bytes(vec![0x02])),
+            (int_value(3), int_value(DATA_TYPE_TRANSACTION as i128)),
+            (
+                int_value(5),
+                Value::Tag(304, Box::new(Value::Map(vec![(int_value(1), path)]))),
+            ),
+        ];
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(dup_map), &mut out).unwrap();
+        assert!(EthSignRequest::from_cbor(&out).is_err());
     }
 }

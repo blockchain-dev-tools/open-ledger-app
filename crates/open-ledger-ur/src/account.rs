@@ -257,6 +257,11 @@ pub fn account_address(seed: &[u8], path: &str) -> Result<[u8; 20]> {
     result
 }
 
+/// 根主密钥 `m` 的 4 字节指纹（`HASH160(pubkey(m))[..4]`），即 BIP-32 master fingerprint (`xfp`)。
+pub fn master_fingerprint(seed: &[u8]) -> Result<[u8; 4]> {
+    fingerprint(seed, "m")
+}
+
 /// 路径公钥的 HASH160 前 4 字节。
 fn fingerprint(seed: &[u8], path: &str) -> Result<[u8; 4]> {
     let mut private_key = hdkey::derive_secp256k1_private_key(seed, path)?;

@@ -22,6 +22,7 @@ use chain_app_api::{
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
+    pub const TIMED_OUT: u16 = 0x6400;
     pub const DENIED: u16 = 0x6985;
     pub const WRONG_DATA: u16 = 0x6A80;
     pub const WRONG_P1_P2: u16 = 0x6A86;
@@ -478,7 +479,8 @@ impl NearModule {
                     out
                 }
             }
-            ReviewOutcome::Rejected | ReviewOutcome::TimedOut => status(sw::DENIED),
+            ReviewOutcome::Rejected => status(sw::DENIED),
+            ReviewOutcome::TimedOut => status(sw::TIMED_OUT),
             ReviewOutcome::Failed(_) => status(sw::UNKNOWN),
         };
         Ok(self.emit(pending.exchange_id, payload))

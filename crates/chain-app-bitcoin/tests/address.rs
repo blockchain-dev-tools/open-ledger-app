@@ -93,14 +93,12 @@ impl KeyService for CryptoKeys {
                     recovery_id: Some(signature[0]),
                 })
             }
-            SignScheme::SchnorrTaprootKeyPath { hash_type } => {
-                let mut message = operation.input.clone();
-                if hash_type != 0 {
-                    message.push(hash_type);
-                }
-                let bytes =
-                    open_ledger_crypto::secp256k1::schnorr_sign_taproot(&private_key, &message)
-                        .map_err(|e| HostError::Unavailable(e.to_string()))?;
+            SignScheme::SchnorrTaprootKeyPath { hash_type: _ } => {
+                let bytes = open_ledger_crypto::secp256k1::schnorr_sign_taproot(
+                    &private_key,
+                    &operation.input,
+                )
+                .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 Ok(Signature {
                     operation_id: operation.operation_id,
                     bytes,

@@ -1055,3 +1055,123 @@ fn safe_exec_transaction_delegatecall_raises_critical() {
         .expect("delegatecall must be flagged");
     assert!(matches!(risk.severity, RiskLevel::Critical));
 }
+
+#[test]
+fn eip1559_transaction_displays_true_nonce_not_chain_id() {
+    let mut fixture = setup();
+    let mut stream = rlp::RlpStream::new_list(9);
+    stream.append(&137u64); // chainId = Polygon
+    stream.append(&42u64); // nonce = 42
+    stream.append(&1_000_000_000u64); // maxPriorityFeePerGas
+    stream.append(&3_000_000_000u64); // maxFeePerGas
+    stream.append(&21_000u64); // gasLimit
+    stream.append(&[0x35u8; 20].as_ref()); // to
+    stream.append(&5000u64); // value
+    stream.append_empty_data(); // data
+    stream.append_raw(&[0xC0], 1); // accessList
+    let mut tx = vec![0x02];
+    tx.extend_from_slice(&stream.out());
+
+    let (_, document, _) =
+        expect_review(submit(&mut fixture, tx_block(0x00, 0x00, &tx, tx.len())));
+    assert_eq!(document.network.chain_id, Some(137));
+    assert_eq!(document.parse_status, ParseStatus::Complete);
+    assert!(matches!(
+        field(&document, "review.field.nonce"),
+        FieldValue::Text { value } if value == "42"
+    ));
+}
+
+#[test]
+fn eip2930_transaction_decodes_all_fields_without_shift() {
+    let mut fixture = setup();
+    let recipient = [0xbbu8; 20];
+    let calldata = transfer_calldata(&recipient, 999);
+    // EIP-2930 (type 0x01): [chainId, nonce, gasPrice, gasLimit, to, value, data, accessList]
+    let mut stream = rlp::RlpStream::new_list(8);
+    stream.append(&10u64); // chainId = Optimism
+    stream.append(&7u64); // nonce = 7
+    stream.append(&4_000_000_000u64); // gasPrice
+    stream.append(&65_000u64); // gasLimit
+    stream.append(&TOKEN.as_ref()); // to
+    stream.append(&0u64); // value
+    stream.append(&calldata); // data (ERC-20 transfer)
+    stream.append_raw(&[0xC0], 1); // accessList
+    let mut tx = vec![0x01];
+    tx.extend_from_slice(&stream.out());
+
+    let (_, document, _) =
+        expect_review(submit(&mut fixture, tx_block(0x00, 0x00, &tx, tx.len())));
+    assert_eq!(document.network.chain_id, Some(10));
+    assert_eq!(document.parse_status, ParseStatus::Complete);
+    assert!(matches!(
+        field(&document, "review.field.nonce"),
+        FieldValue::Text { value } if value == "7"
+    ));
+    assert!(matches!(
+        field(&document, "review.field.gas_price"),
+        FieldValue::Amount { raw, .. } if raw == "4000000000"
+    ));
+    assert!(matches!(
+        field(&document, "review.field.gas"),
+        FieldValue::Text { value } if value == "65000"
+    ));
+    assert!(matches!(
+        field(&document, "review.field.value"),
+        FieldValue::Amount { raw, .. } if raw == "0"
+    ));
+    assert!(matches!(
+        field(&document, "review.field.method"),
+        FieldValue::Text { value } if value == "transfer"
+    ));
+    assert!(matches!(
+        field(&document, "review.field.token_amount"),
+        FieldValue::Text { value } if value == "999"
+    ));
+}
+
+#[test]
+fn eip7702_transaction_flags_unparsed_extension_as_partial() {
+    let mut fixture = setup();
+    // EIP-7702 (type 0x04) 末尾多出 authorizationList，必须降级为 Partial + 警告。
+    let mut stream = rlp::RlpStream::new_list(10);
+    stream.append(&1u64); // chainId
+    stream.append(&9u64); // nonce
+    stream.append(&1_000_000_000u64); // maxPriorityFeePerGas
+    stream.append(&2_000_000_000u64); // maxFeePerGas
+    stream.append(&50_000u64); // gasLimit
+    stream.append(&[0x35u8; 20].as_ref()); // to
+    stream.append(&0u64); // value
+    stream.append_empty_data(); // data
+    stream.append_raw(&[0xC0], 1); // accessList
+    stream.append_raw(&[0xC0], 1); // authorizationList
+    let mut tx = vec![0x04];
+    tx.extend_from_slice(&stream.out());
+
+    let (_, document, _) =
+        expect_review(submit(&mut fixture, tx_block(0x00, 0x00, &tx, tx.len())));
+    assert_eq!(document.parse_status, ParseStatus::Partial);
+    assert!(document
+        .risks
+        .iter()
+        .any(|r| r.code == "eth.unparsed_typed_extension"));
+    assert!(matches!(
+        field(&document, "review.field.nonce"),
+        FieldValue::Text { value } if value == "9"
+    ));
+}
+
+#[test]
+fn review_timeout_returns_0x6400() {
+    let mut fixture = setup();
+    let tx = legacy_tx();
+    let (review_id, _, _) =
+        expect_review(submit(&mut fixture, tx_block(0x00, 0x00, &tx, tx.len())));
+    let payload = expect_emit(
+        fixture
+            .runtime
+            .resolve_review(fixture.session, review_id, ReviewDecision::Timeout)
+            .unwrap(),
+    );
+    assert_eq!(payload, vec![0x64, 0x00]);
+}

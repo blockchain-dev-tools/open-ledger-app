@@ -324,11 +324,14 @@ fn contract_tx(contract_type: u64, type_name: &str, value: &[u8], fee_limit: Opt
     let mut contract = varint_field(1, contract_type);
     contract.extend_from_slice(&len_field(2, &any));
 
-    let mut raw = len_field(11, &contract);
+    // 标准 Transaction.raw（raw_data_hex）：field 1 = ref_block_bytes (2B)，
+    // field 11 = repeated Contract，field 18 = fee_limit。
+    let mut raw = len_field(1, &[0xAB, 0xCD]);
+    raw.extend_from_slice(&len_field(11, &contract));
     if let Some(fee) = fee_limit {
         raw.extend_from_slice(&varint_field(18, fee));
     }
-    len_field(1, &raw)
+    raw
 }
 
 fn transfer_tx(amount: u64) -> Vec<u8> {
@@ -376,7 +379,7 @@ fn two_contract_tx() -> Vec<u8> {
         contract.extend_from_slice(&len_field(2, &any));
         raw.extend_from_slice(&len_field(11, &contract));
     }
-    len_field(1, &raw)
+    raw
 }
 
 fn critical_contract_tx() -> Vec<u8> {
@@ -400,9 +403,10 @@ fn transfer_asset_tx(name: &str, amount: u64, permission: Option<u64>) -> Vec<u8
     if let Some(permission) = permission {
         contract.extend_from_slice(&varint_field(5, permission));
     }
-    let mut raw = len_field(11, &contract);
+    let mut raw = len_field(1, &[0x12, 0x34]);
+    raw.extend_from_slice(&len_field(11, &contract));
     raw.extend_from_slice(&varint_field(18, 10_000_000));
-    len_field(1, &raw)
+    raw
 }
 
 // ── 用例 ──────────────────────────────────────────────────────────────

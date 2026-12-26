@@ -30,6 +30,8 @@ use chain_app_api::{
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
+    /// 设备侧确认超时（I2）。
+    pub const TIMED_OUT: u16 = 0x6400;
     /// `StatusWords::UserCancelled`。
     pub const DENIED: u16 = 0x6985;
     /// `StatusWords::NothingReceived`。
@@ -470,8 +472,8 @@ impl SuiModule {
                         curve: Curve::Ed25519,
                         path,
                         scheme: SignScheme::Ed25519Message,
-                        // 设备签的是宿主交来的整段交易字节（官方 `implementation.rs`）。
-                        input: tx,
+                        // Sui 与官方 `app-sui` 对 `BLAKE2b-256(intent || tx_data)` 32 字节摘要做 Ed25519 签名。
+                        input: crypto.blake2b_256(&tx).to_vec(),
                         public_parameters: Vec::new(),
                     }))
                 } else {
@@ -509,9 +511,8 @@ impl SuiModule {
                     &sui_key_reply(&pending.public_key, &address_bytes),
                 ))
             }
-            ReviewOutcome::Rejected | ReviewOutcome::TimedOut => {
-                Ok(self.reply_status(pending.exchange_id, sw::DENIED))
-            }
+            ReviewOutcome::Rejected => Ok(self.reply_status(pending.exchange_id, sw::DENIED)),
+            ReviewOutcome::TimedOut => Ok(self.reply_status(pending.exchange_id, sw::TIMED_OUT)),
             ReviewOutcome::Failed(_) => Ok(self.reply_status(pending.exchange_id, sw::UNKNOWN)),
         }
     }

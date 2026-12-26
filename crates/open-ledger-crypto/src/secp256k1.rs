@@ -101,9 +101,15 @@ pub fn schnorr_sign(private_key: &[u8], message: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Taproot key-path 签名：先把私钥按 BIP-341 调整（`d' = d + TapTweak(x)`，
-/// 内部公钥为奇 y 时先取反），再对 `message`（32 字节 sighash，必要时已含
-/// 1 字节 hash_type）做 BIP-340 Schnorr 签名。
+/// 内部公钥为奇 y 时先取反），再对 32 字节 BIP-341 `TapSighash` 做 BIP-340 Schnorr 签名。
+/// 注意：`hash_type` 已提交在 `TapSighash` 内部，绝不能追加在待签消息末尾（只追加在 64B 签名后）。
 pub fn schnorr_sign_taproot(private_key: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    if message.len() != 32 {
+        return Err(CryptoError::InvalidData(format!(
+            "taproot sighash must be 32 bytes, got {}",
+            message.len()
+        )));
+    }
     let mut scalar = scalar_from_bytes(private_key)?;
     let point = (ProjectivePoint::GENERATOR * scalar).to_affine();
     // 内部公钥必须是偶 y（BIP-341 的 lift_x 约定）。
@@ -322,5 +328,14 @@ mod tests {
         let verifying = k256::schnorr::VerifyingKey::from_bytes(&output).unwrap();
         let parsed = k256::schnorr::Signature::try_from(signature.as_slice()).unwrap();
         verifying.verify_raw(&message, &parsed).unwrap();
+    }
+
+    #[test]
+    fn taproot_signature_rejects_non_32_byte_message() {
+        let private_key = test_privkey();
+        let mut message = crate::sha256::hash(b"taproot sighash_all").to_vec();
+        message.push(0x01); // 33 bytes: old bug appended hash_type to message
+        assert!(schnorr_sign_taproot(&private_key, &message).is_err());
+        assert!(schnorr_sign_taproot(&private_key, &[0u8; 31]).is_err());
     }
 }

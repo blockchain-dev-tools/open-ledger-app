@@ -23,6 +23,7 @@ use eip712::{
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
+    pub const TIMED_OUT: u16 = 0x6400;
     pub const DENIED: u16 = 0x6985;
     pub const WRONG_DATA: u16 = 0x6A80;
     pub const WRONG_P1_P2: u16 = 0x6A86;
@@ -875,7 +876,8 @@ impl EthereumModule {
                         }
                         _ => status(sw::UNKNOWN),
                     },
-                    ReviewOutcome::Rejected | ReviewOutcome::TimedOut => status(sw::DENIED),
+                    ReviewOutcome::Rejected => status(sw::DENIED),
+                    ReviewOutcome::TimedOut => status(sw::TIMED_OUT),
                     ReviewOutcome::Failed(_) => status(sw::UNKNOWN),
                 }
             }
@@ -889,7 +891,8 @@ impl EthereumModule {
                         None
                     },
                 ),
-                ReviewOutcome::Rejected | ReviewOutcome::TimedOut => status(sw::DENIED),
+                ReviewOutcome::Rejected => status(sw::DENIED),
+                ReviewOutcome::TimedOut => status(sw::TIMED_OUT),
                 ReviewOutcome::Failed(_) => status(sw::UNKNOWN),
             },
         };
@@ -1314,21 +1317,38 @@ struct ParsedTx {
     nonce: String,
     data: Vec<u8>,
     chain_id: Option<u64>,
+    /// EIP-4844 (0x03) / EIP-7702 (0x04) 等含未展开扩展字段的交易类型。
+    has_unparsed_extension: bool,
 }
 
 fn parse_tx(bytes: &[u8], typed: bool) -> Option<ParsedTx> {
-    let body = if typed { &bytes[1..] } else { bytes };
+    let (tx_type, body) = if typed {
+        (*bytes.first()?, &bytes[1..])
+    } else {
+        (0u8, bytes)
+    };
     let rlp = rlp::Rlp::new(body);
     let count = rlp.item_count().ok()?;
-    let (price_idx, gas_idx, to_idx, value_idx, data_idx) = if typed {
-        (3, 4, 5, 6, 7)
-    } else {
-        (1, 2, 3, 4, 5)
-    };
+    // Legacy:   [nonce(0), gasPrice(1), gasLimit(2), to(3), value(4), data(5), (chainId(6), 0, 0)]
+    // EIP-2930: [chainId(0), nonce(1), gasPrice(2), gasLimit(3), to(4), value(5), data(6), accessList(7)]
+    // EIP-1559: [chainId(0), nonce(1), maxPriorityFee(2), maxFee(3), gasLimit(4), to(5), value(6), data(7), accessList(8)]
+    // EIP-4844: [chainId(0), nonce(1), maxPriorityFee(2), maxFee(3), gasLimit(4), to(5), value(6), data(7), accessList(8), maxFeeBlob(9), blobHashes(10)]
+    // EIP-7702: [chainId(0), nonce(1), maxPriorityFee(2), maxFee(3), gasLimit(4), to(5), value(6), data(7), accessList(8), authorizationList(9)]
+    let (nonce_idx, price_idx, gas_idx, to_idx, value_idx, data_idx, has_unparsed_extension) =
+        if !typed {
+            (0, 1, 2, 3, 4, 5, false)
+        } else {
+            match tx_type {
+                0x01 => (1, 2, 3, 4, 5, 6, false),
+                0x02 => (1, 3, 4, 5, 6, 7, false),
+                0x03 | 0x04 => (1, 3, 4, 5, 6, 7, true),
+                _ => return None,
+            }
+        };
     if count <= data_idx {
         return None;
     }
-    let nonce = rlp_val_uint(&rlp.at(0).ok()?);
+    let nonce = rlp_val_uint(&rlp.at(nonce_idx).ok()?);
     let gas_price = rlp_val_uint(&rlp.at(price_idx).ok()?);
     let gas = rlp_val_uint(&rlp.at(gas_idx).ok()?);
     let to = rlp_addr(&rlp.at(to_idx).ok()?);
@@ -1354,6 +1374,7 @@ fn parse_tx(bytes: &[u8], typed: bool) -> Option<ParsedTx> {
         nonce,
         data,
         chain_id,
+        has_unparsed_extension,
     })
 }
 
@@ -2071,6 +2092,15 @@ fn transaction_review(
     }];
     let mut risks = Vec::new();
     let mut parse_status = ParseStatus::Complete;
+    if parsed.has_unparsed_extension {
+        parse_status = ParseStatus::Partial;
+        risks.push(Risk {
+            code: "eth.unparsed_typed_extension".into(),
+            severity: RiskLevel::Warning,
+            parameters: Vec::new(),
+            source: RiskSource::Module,
+        });
+    }
     match decode_contract_call(&parsed.data, crypto) {
         Some(call) => {
             fields.extend(call.fields);

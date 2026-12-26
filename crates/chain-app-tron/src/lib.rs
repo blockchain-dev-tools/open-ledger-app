@@ -33,6 +33,7 @@ use chain_app_api::{
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
+    pub const TIMED_OUT: u16 = 0x6400;
     pub const DENIED: u16 = 0x6985;
     pub const WRONG_DATA: u16 = 0x6A80;
     pub const WRONG_P1_P2: u16 = 0x6A86;
@@ -875,7 +876,8 @@ impl TronModule {
                     status(sw::UNKNOWN)
                 }
             }
-            ReviewOutcome::Rejected | ReviewOutcome::TimedOut => status(sw::DENIED),
+            ReviewOutcome::Rejected => status(sw::DENIED),
+            ReviewOutcome::TimedOut => status(sw::TIMED_OUT),
             ReviewOutcome::Failed(_) => status(sw::UNKNOWN),
         };
         Ok(self.emit(pending.exchange_id, payload))
@@ -1349,23 +1351,17 @@ impl<'a> Pb<'a> {
     }
 }
 
-/// `Transaction.raw` → 合约视图列表。
+/// 标准 `Transaction.raw`（即 TronWeb `raw_data_hex` / `@ledgerhq/hw-app-trx`
+/// 传输的 protobuf）→ 合约视图列表。
+///
+/// 官方 Tron 签名协议直接发送 `Transaction.raw` 并对整段 `Transaction.raw` 做
+/// `SHA-256`（`txID`），其中 field 1 是 `ref_block_bytes`（2 字节）、field 11 是
+/// `repeated Contract`、field 18 是 `fee_limit`。
 ///
 /// T-022 起未知合约类型不再整笔拒绝：只要能读出 `Contract.type` 与
 /// `Any.value`，就生成「通用视图 + 明确风险」。仍然拒绝的是结构性损坏
 /// （没有合约、超过上限、已知类型的必填字段损坏）。
-fn parse_transaction(raw: &[u8], crypto: &dyn HostCrypto) -> Option<Summary> {
-    // Transaction: field 1 = raw (length-delimited)
-    let mut pb = Pb::new(raw);
-    let mut tx_raw: Option<&[u8]> = None;
-    while let Some((field, wire)) = pb.tag() {
-        match (field, wire) {
-            (1, 2) => tx_raw = Some(pb.bytes()?),
-            _ => pb.skip(wire)?,
-        }
-    }
-    let tx_raw = tx_raw?;
-
+fn parse_transaction(tx_raw: &[u8], crypto: &dyn HostCrypto) -> Option<Summary> {
     // Transaction.raw: field 11 = repeated Contract, field 18 = fee_limit
     let mut contracts: Vec<&[u8]> = Vec::new();
     let mut fee_limit: Option<u64> = None;

@@ -327,18 +327,12 @@ impl KeyService for TaprootKeys {
         }
         .private_key_at(&operation.path);
         match operation.scheme {
-            SignScheme::SchnorrTaprootKeyPath { hash_type } => {
-                let mut message = operation.input.clone();
-                if hash_type != 0 {
-                    message.push(hash_type);
-                }
-                Ok(Signature {
-                    operation_id: operation.operation_id,
-                    bytes: secp256k1::schnorr_sign_taproot(&private, &message)
-                        .map_err(|e| HostError::Unavailable(e.to_string()))?,
-                    recovery_id: None,
-                })
-            }
+            SignScheme::SchnorrTaprootKeyPath { hash_type: _ } => Ok(Signature {
+                operation_id: operation.operation_id,
+                bytes: secp256k1::schnorr_sign_taproot(&private, &operation.input)
+                    .map_err(|e| HostError::Unavailable(e.to_string()))?,
+                recovery_id: None,
+            }),
             SignScheme::EcdsaPrehash { .. } => CryptoKeys {
                 seed: self.seed.clone(),
             }
@@ -1162,4 +1156,224 @@ fn sign_psbt_legacy_yields_a_signature_over_the_legacy_digest() {
     verifying_key
         .verify_prehash(&digest, &signature)
         .expect("legacy 签名必须能对独立算出的传统摘要验签");
+}
+
+#[test]
+fn sign_psbt_taproot_sighash_all_verifies_over_32_byte_digest() {
+    let mut fixture = setup_taproot();
+    let mut host = Host::new();
+
+    let spend_pubkey = pubkey_at("m/86'/0'/0'/0/0");
+    let change_pubkey = pubkey_at("m/86'/0'/0'/1/0");
+    let spend_script = p2tr_script(&spend_pubkey);
+
+    let mut witness_utxo = 120_000u64.to_le_bytes().to_vec();
+    witness_utxo.extend(varint(spend_script.len() as u64));
+    witness_utxo.extend_from_slice(&spend_script);
+
+    let input_map = MapBuilder::new()
+        .put(&[0x0E], vec![0x22; 32])
+        .put(&[0x0F], 1u32.to_le_bytes().to_vec())
+        .put(&[0x10], 0xFFFF_FFFDu32.to_le_bytes().to_vec())
+        .put(&[0x01], witness_utxo)
+        // 显式指定 PSBT_IN_SIGHASH_TYPE = SIGHASH_ALL (0x01)。
+        .put(&[0x03], 1u32.to_le_bytes().to_vec())
+        .put(
+            &[&[0x06u8][..], &spend_pubkey[..]].concat(),
+            derivation_value(&[0x8000_0000 + 86, 0x8000_0000, 0x8000_0000, 0, 0]),
+        );
+
+    let recipient_script = p2wpkh_script(&pubkey_at("m/84'/0'/0'/0/9"));
+    let output_paid = MapBuilder::new()
+        .put(&[0x03], 70_000u64.to_le_bytes().to_vec())
+        .put(&[0x04], recipient_script.clone());
+    let change_script = p2tr_script(&change_pubkey);
+    let output_change = MapBuilder::new()
+        .put(&[0x03], 40_000u64.to_le_bytes().to_vec())
+        .put(&[0x04], change_script.clone())
+        .put(
+            &[&[0x02u8][..], &change_pubkey[..]].concat(),
+            derivation_value(&[0x8000_0000 + 86, 0x8000_0000, 0x8000_0000, 1, 0]),
+        );
+
+    let global = MapBuilder::new()
+        .put(&[0x02], 2u32.to_le_bytes().to_vec())
+        .put(&[0x03], 0u32.to_le_bytes().to_vec())
+        .put(&[0x04], varint(1))
+        .put(&[0x05], varint(2))
+        .put(&[0xFB], 2u32.to_le_bytes().to_vec());
+
+    let global_commitment = host.add_map(&global);
+    let input_commitment = host.add_map(&input_map);
+    let paid_commitment = host.add_map(&output_paid);
+    let change_commitment = host.add_map(&output_change);
+    let inputs_root = host.add_list(std::slice::from_ref(&input_commitment));
+    let outputs_root = host.add_list(&[paid_commitment, change_commitment]);
+
+    let template = b"tr(@0/**)".to_vec();
+    host.add_preimage(&template);
+    let key_info = b"[73c5da0a/86'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V".to_vec();
+    let keys_root = host.add_list(std::slice::from_ref(&key_info));
+
+    let mut policy_bytes = vec![0x02, 0x00];
+    policy_bytes.extend(varint(template.len() as u64));
+    policy_bytes.extend_from_slice(&sha256::hash(&template));
+    policy_bytes.extend(varint(1));
+    policy_bytes.extend_from_slice(&keys_root);
+    host.add_preimage(&policy_bytes);
+    let wallet_id = sha256::hash(&policy_bytes);
+
+    let mut data = global_commitment;
+    data.extend(varint(1));
+    data.extend_from_slice(&inputs_root);
+    data.extend(varint(2));
+    data.extend_from_slice(&outputs_root);
+    data.extend_from_slice(&wallet_id);
+    data.extend_from_slice(&[0u8; 32]);
+
+    let mut apdu = vec![0xE1, 0x04, 0x00, 0x01, data.len() as u8];
+    apdu.extend_from_slice(&data);
+
+    let reply = fixture
+        .runtime
+        .submit_wire(fixture.session, Wire::LedgerApdu, apdu)
+        .unwrap();
+    let review_id = match pump(&mut fixture, &mut host, reply) {
+        RuntimeReply::Review { review_id, .. } => review_id,
+        other => panic!("expected review, got {other:?}"),
+    };
+    let first = fixture
+        .runtime
+        .resolve_review(fixture.session, review_id, ReviewDecision::Approve)
+        .unwrap();
+    match pump(&mut fixture, &mut host, first) {
+        RuntimeReply::Emit { payload, .. } => assert_eq!(payload, vec![0x90, 0x00]),
+        other => panic!("expected final 9000, got {other:?}"),
+    }
+
+    let yielded = &host.yielded[0];
+    let sig_with_sighash = &yielded[34..];
+    assert_eq!(sig_with_sighash.len(), 65, "SIGHASH_ALL 必须返回 64B 签名 + 0x01");
+    assert_eq!(sig_with_sighash[64], 0x01);
+
+    let digest = bip341_digest(
+        (120_000, spend_script),
+        &[(70_000, recipient_script), (40_000, change_script)],
+        [0x22; 32],
+        1,
+        0xFFFF_FFFD,
+        0x01,
+    );
+    let output_key = secp256k1::taproot_output_key(&spend_pubkey[1..]).unwrap();
+    let verifying_key = k256::schnorr::VerifyingKey::from_bytes(&output_key).unwrap();
+    let signature = k256::schnorr::Signature::try_from(&sig_with_sighash[..64]).unwrap();
+    verifying_key
+        .verify_raw(&digest, &signature)
+        .expect("Taproot SIGHASH_ALL 必须对 32B BIP-341 TapSighash 验签通过");
+}
+
+#[test]
+fn sign_psbt_legacy_non_empty_script_sig_prev_tx_verifies_txid() {
+    let mut fixture = setup();
+    let mut host = Host::new();
+
+    let spend_pubkey = pubkey_at("m/44'/0'/0'/0/0");
+    let change_pubkey = pubkey_at("m/44'/0'/0'/1/0");
+    let spend_script = p2pkh_script(&spend_pubkey);
+
+    // 真实前序交易带非空 scriptSig（如 P2PKH / coinbase），txid 必须保留 scriptSig。
+    let fake_script_sig = vec![0x48, 0x30, 0x45, 0x02, 0x21, 0x00, 0xAB, 0xCD, 0xEF];
+    let mut prev_tx = Vec::new();
+    prev_tx.extend_from_slice(&2u32.to_le_bytes());
+    prev_tx.extend(varint(1));
+    prev_tx.extend_from_slice(&[0x77u8; 32]);
+    prev_tx.extend_from_slice(&0u32.to_le_bytes());
+    prev_tx.extend(varint(fake_script_sig.len() as u64));
+    prev_tx.extend_from_slice(&fake_script_sig);
+    prev_tx.extend_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+    prev_tx.extend(varint(1));
+    prev_tx.extend_from_slice(&150_000u64.to_le_bytes());
+    prev_tx.extend(varint(spend_script.len() as u64));
+    prev_tx.extend_from_slice(&spend_script);
+    prev_tx.extend_from_slice(&0u32.to_le_bytes());
+    let prev_txid = sha256d::hash(&prev_tx);
+
+    let input_map = MapBuilder::new()
+        .put(&[0x0E], prev_txid.to_vec())
+        .put(&[0x0F], 0u32.to_le_bytes().to_vec())
+        .put(&[0x10], 0xFFFF_FFFDu32.to_le_bytes().to_vec())
+        .put(&[0x00], prev_tx)
+        .put(
+            &[&[0x06u8][..], &spend_pubkey[..]].concat(),
+            derivation_value(&[0x8000_0000 + 44, 0x8000_0000, 0x8000_0000, 0, 0]),
+        );
+
+    let recipient_script = p2pkh_script(&pubkey_at("m/44'/0'/0'/0/5"));
+    let change_script = p2pkh_script(&change_pubkey);
+    let output_paid = MapBuilder::new()
+        .put(&[0x03], 90_000u64.to_le_bytes().to_vec())
+        .put(&[0x04], recipient_script.clone());
+    let output_change = MapBuilder::new()
+        .put(&[0x03], 50_000u64.to_le_bytes().to_vec())
+        .put(&[0x04], change_script.clone())
+        .put(
+            &[&[0x02u8][..], &change_pubkey[..]].concat(),
+            derivation_value(&[0x8000_0000 + 44, 0x8000_0000, 0x8000_0000, 1, 0]),
+        );
+
+    let global = MapBuilder::new()
+        .put(&[0x02], 2u32.to_le_bytes().to_vec())
+        .put(&[0x03], 0u32.to_le_bytes().to_vec())
+        .put(&[0x04], varint(1))
+        .put(&[0x05], varint(2))
+        .put(&[0xFB], 2u32.to_le_bytes().to_vec());
+
+    let global_commitment = host.add_map(&global);
+    let input_commitment = host.add_map(&input_map);
+    let paid_commitment = host.add_map(&output_paid);
+    let change_commitment = host.add_map(&output_change);
+    let inputs_root = host.add_list(&[input_commitment]);
+    let outputs_root = host.add_list(&[paid_commitment, change_commitment]);
+
+    let template = b"pkh(@0/**)".to_vec();
+    host.add_preimage(&template);
+    let key_info = b"[73c5da0a/44'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V".to_vec();
+    let keys_root = host.add_list(std::slice::from_ref(&key_info));
+
+    let mut policy_bytes = vec![0x02, 0x00];
+    policy_bytes.extend(varint(template.len() as u64));
+    policy_bytes.extend_from_slice(&sha256::hash(&template));
+    policy_bytes.extend(varint(1));
+    policy_bytes.extend_from_slice(&keys_root);
+    host.add_preimage(&policy_bytes);
+    let wallet_id = sha256::hash(&policy_bytes);
+
+    let mut data = global_commitment;
+    data.extend(varint(1));
+    data.extend_from_slice(&inputs_root);
+    data.extend(varint(2));
+    data.extend_from_slice(&outputs_root);
+    data.extend_from_slice(&wallet_id);
+    data.extend_from_slice(&[0u8; 32]);
+
+    let mut apdu = vec![0xE1, 0x04, 0x00, 0x01, data.len() as u8];
+    apdu.extend_from_slice(&data);
+
+    let reply = fixture
+        .runtime
+        .submit_wire(fixture.session, Wire::LedgerApdu, apdu)
+        .unwrap();
+    let review_id = match pump(&mut fixture, &mut host, reply) {
+        RuntimeReply::Review { review_id, .. } => review_id,
+        other => panic!("expected review, got {other:?}"),
+    };
+    let first = fixture
+        .runtime
+        .resolve_review(fixture.session, review_id, ReviewDecision::Approve)
+        .unwrap();
+    match pump(&mut fixture, &mut host, first) {
+        RuntimeReply::Emit { payload, .. } => assert_eq!(payload, vec![0x90, 0x00]),
+        other => panic!("expected final 9000, got {other:?}"),
+    }
+    assert_eq!(host.yielded.len(), 1);
 }

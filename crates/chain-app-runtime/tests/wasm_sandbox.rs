@@ -377,3 +377,55 @@ fn oversized_host_to_guest_input_is_rejected_before_guest_alloc() {
         std::mem::size_of::<ServiceResult>(),
     );
 }
+
+#[test]
+fn step_trap_drops_live_instance_and_allows_clean_reopen() {
+    // 第一次调用 ol_step 直接 unreachable（模拟 OutOfFuel / panic）；
+    // 宿主必须丢弃受污染的 LiveInstance，后续 step 不再重入该实例，且重新 open 后恢复正常。
+    let trap_step = "(unreachable)";
+    let wasm = base_wat(1, "", DEFAULT_ALLOC, trap_step, 1024, &[]);
+    let factory = WasmModuleFactory::from_bytes(
+        &wasm,
+        Arc::new(open_ledger_crypto::NativeHostCrypto),
+        Budget::default(),
+    )
+    .unwrap();
+    let mut app = chain_app_api::ModuleFactory::create(&factory);
+    let config = SessionConfig {
+        session_id: 1,
+        epoch: 1,
+        granted: CapabilitySet::default(),
+        public_config: Vec::new(),
+    };
+    app.open(config.clone()).unwrap();
+
+    let crypto = open_ledger_crypto::NativeHostCrypto;
+    let first_err = app
+        .step(
+            Event::Wire {
+                exchange_id: 1,
+                wire: Wire::LedgerApdu,
+                payload: vec![0xE0, 0x02, 0x00, 0x00, 0x00],
+            },
+            &crypto,
+        )
+        .unwrap_err();
+    assert!(matches!(first_err, AppError::Internal(_)), "{first_err:?}");
+
+    // trap 后实例已销毁：再次 step 返回 session not open，不会对已污染内存再次调用。
+    let second_err = app
+        .step(
+            Event::Wire {
+                exchange_id: 2,
+                wire: Wire::LedgerApdu,
+                payload: vec![0xE0, 0x02, 0x00, 0x00, 0x00],
+            },
+            &crypto,
+        )
+        .unwrap_err();
+    assert_eq!(second_err, AppError::InvalidEvent("wasm session not open".into()));
+
+    // 重新 open 创建干净的 Store 与实例，不会卡死。
+    app.open(config).unwrap();
+    app.close(CancelReason::HostShutdown);
+}

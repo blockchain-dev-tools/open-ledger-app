@@ -489,7 +489,12 @@ fn native_transfer_is_parsed_and_signed_over_the_raw_bytes() {
     )
     .unwrap();
     let signature = DalekSignature::from_slice(&body[1..]).unwrap();
-    verifying.verify_strict(&tx, &signature).unwrap();
+    let digest = open_ledger_crypto::blake2b::hash(&tx);
+    verifying.verify_strict(&digest, &signature).unwrap();
+    assert!(
+        verifying.verify_strict(&tx, &signature).is_err(),
+        "Sui SIGN_TX must sign blake2b-256(intent||tx), not raw tx bytes"
+    );
 }
 
 #[test]

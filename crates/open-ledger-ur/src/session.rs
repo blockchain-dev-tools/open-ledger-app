@@ -11,6 +11,8 @@ use open_ledger_biz::errors::{ChainError, Result};
 pub const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// 帧数上限：正常请求远小于此值，超过即视为恶意或损坏。
 pub const MAX_FRAMES: usize = 256;
+/// 单帧原始 QR 文本长度上限（入口拦截，防止超大字符串在解码前耗尽内存）。
+pub const MAX_FRAME_LEN: usize = 4096;
 /// 解出的 CBOR 上限。一期只收 ETH 交易请求，16 KiB 绰绰有余。
 pub const MAX_BYTES: usize = 16 * 1024;
 
@@ -61,7 +63,14 @@ impl UrSession {
     /// 收一帧；大小写不敏感，重复帧只报 `Duplicate` 不报错。
     pub fn receive(&mut self, part: &str) -> Result<ReceiveState> {
         self.check_deadline()?;
-        let normalized = part.trim().to_lowercase();
+        let trimmed = part.trim();
+        if trimmed.len() > MAX_FRAME_LEN {
+            return Err(ChainError::ParseError(format!(
+                "UR frame too long ({} > {MAX_FRAME_LEN})",
+                trimmed.len()
+            )));
+        }
+        let normalized = trimmed.to_lowercase();
         if !normalized.starts_with("ur:") {
             return Err(ChainError::ParseError("not a ur: string".into()));
         }
@@ -74,14 +83,14 @@ impl UrSession {
             });
         }
 
-        if !self.seen.insert(normalized.clone()) {
+        if self.seen.contains(&normalized) {
             return Ok(ReceiveState {
                 status: PartStatus::Duplicate,
                 received: self.received,
                 total: self.total,
             });
         }
-        if self.seen.len() > MAX_FRAMES {
+        if self.seen.len() >= MAX_FRAMES {
             return Err(ChainError::ParseError(format!(
                 "too many frames (>{MAX_FRAMES})"
             )));
@@ -94,10 +103,11 @@ impl UrSession {
                         "invalid frame count {total}"
                     )));
                 }
-                self.total = total as usize;
                 self.decoder
                     .receive(&normalized)
                     .map_err(|e| ChainError::ParseError(format!("UR frame: {e}")))?;
+                self.seen.insert(normalized);
+                self.total = total as usize;
                 self.received += 1;
                 if self.decoder.is_complete() {
                     let message = self
@@ -113,8 +123,9 @@ impl UrSession {
                 Ok(self.state(PartStatus::Pending))
             }
             None => {
-                let ur = UR::from_ur_string(normalized)
+                let ur = UR::from_ur_string(normalized.clone())
                     .map_err(|e| ChainError::ParseError(format!("UR string: {e}")))?;
+                self.seen.insert(normalized);
                 self.received = 1;
                 self.total = 1;
                 self.finish(ur.ur_type_str(), ur.cbor().to_cbor_data())?;
@@ -125,6 +136,9 @@ impl UrSession {
 
     /// 完成后的 `(ur_type, cbor)`；未完成或超时为 `None`。
     pub fn result(&self) -> Option<(&str, &[u8])> {
+        if self.is_expired() {
+            return None;
+        }
         self.complete
             .as_ref()
             .map(|(ur_type, cbor)| (ur_type.as_str(), cbor.as_slice()))
@@ -246,5 +260,35 @@ mod tests {
         let mut session = UrSession::with_timeout(Duration::ZERO);
         assert!(session.is_expired());
         assert!(session.receive(&parts[0]).is_err());
+    }
+
+    #[test]
+    fn result_returns_none_after_session_expires() {
+        let single = frames(0);
+        let mut session = UrSession::with_timeout(Duration::from_millis(5));
+        assert_eq!(session.receive(&single[0]).unwrap().status, PartStatus::Complete);
+        assert!(session.result().is_some());
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(session.is_expired());
+        assert!(session.result().is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_frame_string_before_decoding() {
+        let mut session = UrSession::new();
+        let huge = format!("ur:eth-sign-request/{}", "a".repeat(MAX_FRAME_LEN));
+        assert!(session.receive(&huge).is_err());
+    }
+
+    #[test]
+    fn invalid_frame_does_not_corrupt_total_progress() {
+        let parts = frames(4);
+        let mut session = UrSession::new();
+        let first = session.receive(&parts[0]).unwrap();
+        assert_eq!(first.status, PartStatus::Pending);
+        let expected_total = first.total;
+        assert!(session.receive("ur:eth-sign-request/1-99/notvalidbytewords").is_err());
+        let dup = session.receive(&parts[0]).unwrap();
+        assert_eq!(dup.total, expected_total);
     }
 }

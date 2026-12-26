@@ -21,6 +21,7 @@ use chain_app_api::{
 
 pub mod sw {
     pub const OK: u16 = 0x9000;
+    pub const TIMED_OUT: u16 = 0x6400;
     pub const DENIED: u16 = 0x6985;
     pub const WRONG_DATA: u16 = 0x6A80;
     pub const WRONG_P1_P2: u16 = 0x6A86;
@@ -103,7 +104,8 @@ impl Summary {
             version: "legacy".into(),
             ..Default::default()
         };
-        let (version, msg) = if !message.is_empty() && message[0] & 0x80 != 0 {
+        let is_versioned = !message.is_empty() && message[0] & 0x80 != 0;
+        let (version, msg) = if is_versioned {
             (format!("v{}", message[0] & 0x7f), &message[1..])
         } else {
             ("legacy".to_string(), message)
@@ -134,39 +136,45 @@ impl Summary {
         pos += n;
         summary.fee_payer = Some(crypto.base58_encode(keys[0]));
 
-        for _ in 0..ix_count {
+        let mut all_instructions_known = ix_count == 1;
+        for ix_index in 0..ix_count {
             let Some(program_idx) = msg.get(pos).copied() else {
+                summary.complete = false;
                 return summary;
             };
             pos += 1;
             let Some((acct_len, n)) = read_compact_u16(msg, pos) else {
+                summary.complete = false;
                 return summary;
             };
             pos += n;
             let acct_len = acct_len as usize;
             if pos + acct_len > msg.len() {
+                summary.complete = false;
                 return summary;
             }
             let ix_accounts = &msg[pos..pos + acct_len];
             pos += acct_len;
             let Some((data_len, n)) = read_compact_u16(msg, pos) else {
+                summary.complete = false;
                 return summary;
             };
             pos += n;
             let data_len = data_len as usize;
             if pos + data_len > msg.len() {
+                summary.complete = false;
                 return summary;
             }
             let ix_data = &msg[pos..pos + data_len];
             pos += data_len;
 
-            if summary.program_id.is_none() {
+            if ix_index == 0 {
                 if let Some(key) = keys.get(program_idx as usize) {
                     summary.program_id = Some(crypto.base58_encode(key));
                     // System Program（32 × 0x00）的 Transfer 指令：
-                    // data = [u32 LE 判别式 = 2][u64 LE lamports]。
+                    // data = [u32 LE 判别式 = 2][u64 LE lamports]（严格 12 字节）。
                     if key.iter().all(|b| *b == 0)
-                        && ix_data.len() >= 12
+                        && ix_data.len() == 12
                         && ix_data[0..4] == [2, 0, 0, 0]
                     {
                         if let Some(to_idx) = ix_accounts.get(1) {
@@ -177,24 +185,54 @@ impl Summary {
                         let mut buf = [0u8; 8];
                         buf.copy_from_slice(&ix_data[4..12]);
                         summary.lamports = Some(u64::from_le_bytes(buf).to_string());
-                        summary.complete = true;
+                    } else {
+                        all_instructions_known = false;
                     }
+                } else {
+                    all_instructions_known = false;
                 }
+            } else {
+                // 多指令交易中第 2 条及以后未逐条审阅，绝不能标 Complete。
+                all_instructions_known = false;
             }
         }
+        // 版本化消息（v0）若带有 Address Lookup Tables 或任一版本有未解析尾字节，
+        // 必须降级为 Partial + 风险告警。
+        let tail_clean = if is_versioned {
+            match read_compact_u16(msg, pos) {
+                Some((0, n)) => pos + n == msg.len(),
+                _ => false,
+            }
+        } else {
+            pos == msg.len()
+        };
+        summary.complete =
+            all_instructions_known && tail_clean && summary.to.is_some() && summary.lamports.is_some();
         summary
     }
 }
 
+/// Solana `short_vec`（compact-u16）：小端 7-bit 变长编码，最多 3 字节。
 fn read_compact_u16(data: &[u8], offset: usize) -> Option<(u16, usize)> {
-    let first = *data.get(offset)? as u16;
-    match first & 0x80 {
-        0 => Some((first, 1)),
-        _ => {
-            let second = *data.get(offset + 1)? as u16;
-            Some((((first & 0x7f) << 8) | second, 2))
-        }
+    let b0 = *data.get(offset)?;
+    if b0 & 0x80 == 0 {
+        return Some((u16::from(b0), 1));
     }
+    let b1 = *data.get(offset + 1)?;
+    if b1 & 0x80 == 0 {
+        if b1 == 0 {
+            return None; // 非规范编码
+        }
+        let value = u16::from(b0 & 0x7f) | (u16::from(b1) << 7);
+        return Some((value, 2));
+    }
+    let b2 = *data.get(offset + 2)?;
+    if b2 == 0 || b2 > 0x03 {
+        return None; // 溢出 u16 或非规范编码
+    }
+    let value =
+        u16::from(b0 & 0x7f) | (u16::from(b1 & 0x7f) << 7) | (u16::from(b2) << 14);
+    Some((value, 3))
 }
 
 enum Stage {
@@ -681,7 +719,8 @@ impl SolanaModule {
                     status(sw::UNKNOWN)
                 }
             }
-            ReviewOutcome::Rejected | ReviewOutcome::TimedOut => status(sw::DENIED),
+            ReviewOutcome::Rejected => status(sw::DENIED),
+            ReviewOutcome::TimedOut => status(sw::TIMED_OUT),
             ReviewOutcome::Failed(_) => status(sw::UNKNOWN),
         };
         Ok(self.emit(
@@ -849,5 +888,107 @@ impl chain_app_api::ModuleFactory for SolanaFactory {
 
     fn create(&self) -> Box<dyn ChainApp> {
         Box::new(SolanaModule::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyCrypto;
+    impl HostCrypto for DummyCrypto {
+        fn sha256(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+        fn sha256d(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+        fn keccak256(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+        fn ripemd160(&self, _: &[u8]) -> [u8; 20] { [0; 20] }
+        fn hash160(&self, _: &[u8]) -> [u8; 20] { [0; 20] }
+        fn blake2b_256(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+        fn base58_encode(&self, bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        fn base58check_encode(&self, bytes: &[u8]) -> String {
+            self.base58_encode(bytes)
+        }
+        fn taproot_output_key(&self, _: &[u8; 32]) -> Result<[u8; 32], AppError> {
+            Ok([0; 32])
+        }
+        fn segwit_encode(&self, _: &str, _: u8, _: &[u8]) -> Result<String, AppError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn compact_u16_follows_solana_short_vec_le_7bit() {
+        assert_eq!(read_compact_u16(&[0x00], 0), Some((0, 1)));
+        assert_eq!(read_compact_u16(&[0x7f], 0), Some((127, 1)));
+        // 128 = 0x80 => [0x80, 0x01] (LE 7-bit, NOT (0<<8)|1 = 1!)
+        assert_eq!(read_compact_u16(&[0x80, 0x01], 0), Some((128, 2)));
+        // 300 = 0b10_0101100 => b0=0xac, b1=0x02
+        assert_eq!(read_compact_u16(&[0xac, 0x02], 0), Some((300, 2)));
+        // 16383 = [0xff, 0x7f]
+        assert_eq!(read_compact_u16(&[0xff, 0x7f], 0), Some((16383, 2)));
+        // 16384 = [0x80, 0x80, 0x01] (3-byte)
+        assert_eq!(read_compact_u16(&[0x80, 0x80, 0x01], 0), Some((16384, 3)));
+        // 65535 = [0xff, 0xff, 0x03]
+        assert_eq!(read_compact_u16(&[0xff, 0xff, 0x03], 0), Some((65535, 3)));
+        // Overflow & non-canonical rejected
+        assert_eq!(read_compact_u16(&[0x80, 0x00], 0), None);
+        assert_eq!(read_compact_u16(&[0xff, 0xff, 0x04], 0), None);
+    }
+
+    fn system_transfer_msg(extra_ix: bool, v0_with_alt: bool) -> Vec<u8> {
+        let mut msg = Vec::new();
+        if v0_with_alt {
+            msg.push(0x80); // v0 prefix
+        }
+        msg.extend_from_slice(&[1, 0, 1]); // header
+        msg.push(3); // 3 accounts
+        msg.extend_from_slice(&[0x11; 32]); // fee payer
+        msg.extend_from_slice(&[0x22; 32]); // recipient
+        msg.extend_from_slice(&[0x00; 32]); // System Program
+        msg.extend_from_slice(&[0xaa; 32]); // recent blockhash
+        msg.push(if extra_ix { 2 } else { 1 }); // ix count
+        // ix 0: System Transfer (program_idx=2, accounts=[0,1], data=[2u32 LE, 1000u64 LE])
+        msg.push(2);
+        msg.push(2);
+        msg.extend_from_slice(&[0, 1]);
+        msg.push(12);
+        msg.extend_from_slice(&2u32.to_le_bytes());
+        msg.extend_from_slice(&1000u64.to_le_bytes());
+        if extra_ix {
+            // ix 1: malicious second instruction
+            msg.push(2);
+            msg.push(1);
+            msg.push(0);
+            msg.push(4);
+            msg.extend_from_slice(&[9, 9, 9, 9]);
+        }
+        if v0_with_alt {
+            // 1 address table lookup entry
+            msg.push(1);
+            msg.extend_from_slice(&[0x55; 32]);
+            msg.push(0);
+            msg.push(0);
+        }
+        msg
+    }
+
+    #[test]
+    fn summary_downgrades_multi_instruction_and_v0_alt_transactions() {
+        let single = Summary::parse(&system_transfer_msg(false, false), &DummyCrypto);
+        assert!(single.complete);
+        assert_eq!(single.lamports.as_deref(), Some("1000"));
+
+        let multi = Summary::parse(&system_transfer_msg(true, false), &DummyCrypto);
+        assert!(
+            !multi.complete,
+            "multi-instruction tx with unparsed ix #1 must not be marked Complete"
+        );
+
+        let v0_alt = Summary::parse(&system_transfer_msg(false, true), &DummyCrypto);
+        assert!(
+            !v0_alt.complete,
+            "v0 tx with address table lookups must not be marked Complete"
+        );
     }
 }
